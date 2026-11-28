@@ -332,7 +332,7 @@ Run `connic <command> --help` for flags and examples.
 
 Quick tests are deleted when the session ends and leave the preferred reusable environment unchanged. Named environments retain their data, variables, and connectors. Use `connic dev --quick` or `connic dev my-feature` to select either mode directly; use one of these explicit choices for unattended runs.
 
-Changes under the standard source directories hot-reload. Dependencies are installed from `requirements.txt` when the session starts, so changing that file requires stopping and recreating the dev session.
+Changes under the standard source directories hot-reload. Changes in [`retrieval/`](https://connic.co/docs/v1/platform/retrieval) sync to the dev environment's Retrieval. Dependencies are installed from `requirements.txt` when the session starts, so changing that file requires stopping and recreating the dev session.
 
 This is the main development loop when you need real connectors, predefined tools, and environment-scoped services.
 
