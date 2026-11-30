@@ -1150,10 +1150,11 @@ async def file_read(path: str) -> Dict[str, Any]:
 
 async def file_write(
     path: str,
-    content: Union[str, bytes],
+    content: Union[str, bytes, None] = None,
     mime_type: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
     overwrite: bool = False,
+    input_file: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Write a file to project files. Missing folders are created.
@@ -1161,17 +1162,21 @@ async def file_write(
     Args:
         path: File path such as "reports/2026/summary.md".
         content: Text content, or bytes for binary files such as PDFs or images.
-        mime_type: Content type. Guessed from the file name if omitted.
+        mime_type: Content type. Defaults to the attached file's type with input_file,
+                   else guessed from the file name.
         metadata: Custom fields to filter on later, e.g. {"status": "pending"}.
                   Keys must not start with "_".
         overwrite: Replace an existing file at this path. Without it, an
                    existing path gets a numbered name such as "summary (2).md".
+        input_file: Save a file attached to the run input instead of content:
+                    its name or number, such as "invoice.pdf" or "2".
 
     Returns:
         The stored file's metadata, including the final _path.
 
     Example:
         result = await file_write("reports/summary.md", "# Summary", metadata={"status": "draft"})
+        result = await file_write("invoices/acme.pdf", input_file="invoice.pdf")
     """
     raise RuntimeError(
         "file_write will be auto-injected when testing using the connic CLI or deploying. "
