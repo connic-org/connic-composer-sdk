@@ -1017,6 +1017,8 @@ class ProjectLoader:
             for entry in config.approval.inputs:
                 name = next(iter(entry))
                 duplicate_tool_names.setdefault(name, []).append(name)
+        if config.sandbox is not None and config.sandbox.enabled:
+            duplicate_tool_names.setdefault("run_code", []).append("sandbox")
 
         collisions = {
             tool_name: refs

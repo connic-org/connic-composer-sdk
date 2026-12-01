@@ -481,6 +481,35 @@ class ContextCompressionConfig(BaseModel):
     )
 
 
+class SandboxConfig(BaseModel):
+    """
+    Sandbox configuration: the agent runs Python code with the run_code tool.
+
+    The code runs in a sandbox without network, file system or packages beyond
+    the standard library. It can call the agent's file tools. With tool code mode,
+    it can call all the agent's tools that don't need approval or show a UI.
+
+    Example YAML:
+        sandbox:
+          enabled: true
+          tool_code_mode: true
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="Add the run_code tool, which runs Python code in a sandbox.")
+    tool_code_mode: bool = Field(
+        default=False,
+        description="The agent calls its tools as functions inside run_code instead of as separate tools. "
+                    "Tools that need approval or show a UI stay separate tools.",
+    )
+
+    @model_validator(mode="after")
+    def validate_tool_code_mode(self):
+        if self.tool_code_mode and not self.enabled:
+            raise ValueError("sandbox.tool_code_mode requires the sandbox to be enabled")
+        return self
+
+
 class ConcurrencyConfig(BaseModel):
     """
     Key-based concurrency control for agent runs.
@@ -1396,6 +1425,12 @@ class AgentConfig(BaseModel):
         default=None,
         description="Context compression configuration for long-running LLM sessions.",
     )
+
+    sandbox: Optional[SandboxConfig] = Field(
+        default=None,
+        description="Sandbox configuration. Adds the run_code tool, which runs Python code; "
+                    "with tool_code_mode, the code calls the agent's tools.",
+    )
     
     # Guardrails configuration
     guardrails: Optional[GuardrailsConfig] = Field(
@@ -1549,6 +1584,10 @@ class AgentConfig(BaseModel):
             raise ValueError("voice_config is only supported for LLM agents")
         if self.apps and self.type != AgentType.LLM:
             raise ValueError("apps is only supported for LLM agents")
+        if self.sandbox is not None and self.type != AgentType.LLM:
+            raise ValueError("sandbox is only supported for LLM agents")
+        if self.sandbox is not None and self.sandbox.tool_code_mode and self.voice_config is not None:
+            raise ValueError("sandbox.tool_code_mode is not supported for voice agents")
         if self.type == AgentType.LLM:
             if not self.model:
                 raise ValueError("LLM agents require 'model' to be specified")

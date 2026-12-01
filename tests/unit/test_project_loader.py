@@ -1079,6 +1079,29 @@ def test_approval_inputs_reject_collisions_with_existing_tool_names(tmp_path, to
     assert "get_mfa" in loader._load_errors[0]
 
 
+def test_sandbox_rejects_a_tool_named_run_code(tmp_path):
+    write_file(tmp_path / "tools" / "code.py", "def run_code(code: str) -> str:\n    return code")
+    write_file(
+        tmp_path / "agents" / "assistant.yaml",
+        """
+        version: "1.0"
+        name: assistant
+        model: openai/gpt-5.2
+        description: Runs code.
+        system_prompt: Run code when needed.
+        tools:
+          - code.run_code
+        sandbox:
+          enabled: true
+        """,
+    )
+
+    loader = ProjectLoader(str(tmp_path))
+    assert loader.load_agents() == []
+    assert "Agent exposes duplicate tool names" in loader._load_errors[0]
+    assert "'run_code' via code.run_code, sandbox" in loader._load_errors[0]
+
+
 def test_approval_inputs_reject_dotted_names(tmp_path):
     write_file(
         tmp_path / "agents" / "assistant.yaml",

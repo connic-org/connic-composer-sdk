@@ -469,6 +469,29 @@ def test_agent_apps_need_an_llm_agent():
         )
 
 
+def test_agent_sandbox_block_enables_run_code_without_tool_code_mode():
+    sandbox = AgentConfig(**_llm_agent(sandbox={})).sandbox
+
+    assert sandbox.enabled is True
+    assert sandbox.tool_code_mode is False
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"sandbox": {"enabled": False, "tool_code_mode": True}}, "requires the sandbox to be enabled"),
+        (
+            {"sandbox": {"tool_code_mode": True}, "model": "openai/gpt-realtime", "voice_config": {}},
+            "tool_code_mode is not supported for voice agents",
+        ),
+        ({"type": "sequential", "agents": ["a"], "sandbox": {}}, "sandbox is only supported for LLM agents"),
+    ],
+)
+def test_agent_sandbox_settings_are_checked(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        AgentConfig(**_llm_agent(**overrides))
+
+
 @pytest.mark.parametrize("user", ["user_id", "input.user_id", "context.", "context._system", "context.user..id"])
 def test_mcp_server_config_credential_rejects_invalid_user_path(user):
     with pytest.raises(ValueError, match="credential.user must be a context"):
