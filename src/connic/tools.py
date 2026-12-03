@@ -97,6 +97,8 @@ async def send_connector(
     """
     Queue a configured middleware outbound connector call.
 
+    Deprecated: keeps working until April 30, 2027. Use ``connector(key).<tool>()`` instead.
+
     Args:
         action_name: The configured call name for the middleware outbound connector.
         payload: Connector-owned payload fields.
@@ -109,6 +111,38 @@ async def send_connector(
         "send_connector will be auto-injected when testing using the connic CLI or deploying. "
         "Run 'connic test' to test your agents with predefined tools."
     )
+
+
+class _ConnectorTools:
+    def __getattr__(self, tool: str):
+        if tool.startswith("_"):
+            raise AttributeError(tool)
+
+        async def call(**params: Any) -> Any:
+            raise RuntimeError(
+                "connector will be auto-injected when testing using the connic CLI or deploying. "
+                "Run 'connic test' to test your agents with predefined tools."
+            )
+
+        return call
+
+
+def connector(key: str) -> Any:
+    """
+    Call the tools of a connector in the run's environment.
+
+    Any tool of the connector's type works, whether or not an agent lists it.
+
+    Args:
+        key: The connector's key: the file name of connectors/<key>.yaml, or the key set in the dashboard.
+
+    Returns:
+        An object whose attributes are the connector's tools. Await them with the tool's parameters.
+
+    Example:
+        chat = await connector("support-bot").get_chat(chat_id=-1001234567890)
+    """
+    return _ConnectorTools()
 
 
 async def record_cost(
@@ -1338,6 +1372,7 @@ async def user_credential(name: str, user: str, rejected: Optional[str] = None) 
 __all__ = [
     "trigger_agent",
     "trigger_agent_at",
+    "connector",
     "send_connector",
     "record_cost",
     "retrieval_query",

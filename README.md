@@ -326,6 +326,8 @@ Run `connic <command> --help` for flags and examples.
 - schema and middleware loading problems
 - test suites in `tests/` with schema errors or references to missing agents or apps
 
+`connic lint --fix` first rewrites deprecated settings that have an exact replacement, such as connector files with `mode:` and `agents:`, and keeps the files' comments. It lists what is left to change by hand.
+
 ### Hot-Reload Testing
 
 `connic dev` opens a menu with a reusable development environment selected by default. Use Up/Down to move and Enter to select, then enter a name for a new reusable environment. The CLI saves the preferred reusable environment in `.connic`; when valid, it appears first and is selected by default on the next run. The CLI then syncs local changes while you iterate.

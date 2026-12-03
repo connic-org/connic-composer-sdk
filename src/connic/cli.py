@@ -25,7 +25,9 @@ from .app_schema import (
     AppBuild,
     is_app_source,
 )
+from .connector_fields import TOOL_OPERATIONS
 from .core import RetryOptions, model_choices
+from .lint_fix import access_replacement, fix_deprecations
 from .loader import ProjectLoader
 from .migrate import register_migrate_command
 from .project_paths import (
@@ -1413,6 +1415,8 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
         loader._load_errors.clear()
         api_spec_warnings = list(loader._api_spec_warnings)
         loader._api_spec_warnings.clear()
+        connector_tool_warnings = list(dict.fromkeys(loader._connector_tool_warnings))
+        loader._connector_tool_warnings.clear()
     except FileNotFoundError as e:
         _err(str(e))
         _info("Run `connic init` to create a sample project.")
@@ -1440,12 +1444,7 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
             location = config.source_path or config.name
             import yaml as _yaml
 
-            # Rules that are always true print as YAML true, as people write them.
-            rules = {
-                resource: {scope: {op: rule == "true" or rule for op, rule in ops.items()} for scope, ops in scopes.items()}
-                for resource, scopes in config.access_rules().items()
-            }
-            replacement = _yaml.safe_dump({"access": rules}, sort_keys=False).rstrip()
+            replacement = _yaml.safe_dump({"access": access_replacement(config)}, sort_keys=False).rstrip()
             deprecation_warnings.append(
                 f"{location}: database, retrieval and files are deprecated; replace them with:\n{replacement}"
             )
@@ -1478,14 +1477,23 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
     loader._load_errors.clear()
     for key, connector in connectors.items():
         for warning in connector.deprecations():
-            _warn(f"connectors/{key}.yaml: {warning}")
+            first, *rest = warning.split("\n")
+            _warn(f"connectors/{key}.yaml: {first}")
+            for line in rest:
+                _info(line)
     if not quiet:
         if connectors:
             _ok(f"{len(connectors)} connector(s) loaded")
             for key, connector in connectors.items():
-                linked = sorted({link.name for _, spec in connector.specs() for link in spec["agents"]})
+                specs = [spec for _, spec in connector.specs()]
+                entries = [
+                    f"{section}: {', '.join(names)}"
+                    for section in ("triggers", "results", "calls", "actions")
+                    if (names := sorted({entry["agent"] for spec in specs for entry in spec[section]}))
+                ]
+                linked = f" → {'; '.join(entries)}" if entries else ""
                 environments = f" [{', '.join(connector.environments)}]" if connector.environments else ""
-                _info(f"{key}: {connector.type} ({connector.mode}) → {', '.join(linked)}{environments}")
+                _info(f"{key}: {connector.type}{linked}{environments}")
         elif not loader.connectors_dir.exists():
             _info("No connectors/ directory found")
 
@@ -1524,6 +1532,8 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
             return False
         if api_spec_warnings:
             _info(f"{len(api_spec_warnings)} API spec tool ref(s) skipped (validated at deploy time)")
+        if connector_tool_warnings:
+            _info(f"{len(connector_tool_warnings)} connector tool ref(s) for connectors outside connectors/ (validated at deploy time)")
         agent_names = [a.config.name for a in agents]
         connector_summary = f", {len(connectors)} connector(s)" if connectors else ""
         app_summary = f", {len(apps)} app(s)" if apps else ""
@@ -1607,6 +1617,11 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
         for ref in api_spec_warnings:
             _info(f"- {ref}")
 
+    if connector_tool_warnings:
+        _step(f"{len(connector_tool_warnings)} connector tool ref(s) not checked locally:")
+        for warning in connector_tool_warnings:
+            _info(f"- {warning}")
+
     if errors:
         _step(f"Validation failed with {len(errors)} error(s):")
         for err in errors:
@@ -1621,13 +1636,23 @@ register_migrate_command(main, _write_essential_files, _run_lint)
 
 @main.command()
 @click.option("--verbose", "-v", is_flag=True, help="Show detailed output")
-def lint(verbose: bool):
+@click.option("--fix", is_flag=True, help="Rewrite deprecated settings in agents/ and connectors/ to their replacements")
+def lint(verbose: bool, fix: bool):
     """Validate agent configurations and tools.
 
     Loads all agents and tools, validates configurations,
     and displays a summary of the project.
     """
     _h1("Lint")
+    if fix:
+        _step("Fixing deprecated settings...")
+        report = fix_deprecations()
+        for path in report.changed:
+            _ok(f"rewrote {path}")
+        if not report.changed:
+            _info("Nothing to rewrite")
+        for note in report.notes:
+            _warn(note)
     if not _run_lint(verbose=verbose):
         sys.exit(1)
 
@@ -1642,26 +1667,37 @@ def tools():
     except FileNotFoundError:
         _fail_and_exit("No tools/ directory found.")
 
-    if not discovered:
+    if discovered:
+        _step("Available tools:")
+        for module, functions in sorted(discovered.items()):
+            _info(f"{module.replace('.', '/')}.py:")
+            for func_name in functions:
+                try:
+                    tool = loader._resolve_tools(f"{module}.{func_name}")[0]
+                    desc = tool.description.split('\n')[0][:60]
+                    if len(tool.description.split('\n')[0]) > 60:
+                        desc += "..."
+                    _info(f"  - {func_name}: {desc}")
+                except Exception:
+                    _info(f"  - {func_name}")
+
+        _step("Reference in agent YAML:")
+        _info("Use the exact module path under tools/, e.g. <module>.<function> or <directory>.<module>.<function>")
+    else:
         _step("No tools found in tools/ directory.")
         _info("Create Python files in tools/ with typed functions.")
-        sys.exit(0)
 
-    _step("Available tools:")
-    for module, functions in sorted(discovered.items()):
-        _info(f"{module.replace('.', '/')}.py:")
-        for func_name in functions:
-            try:
-                tool = loader._resolve_tools(f"{module}.{func_name}")[0]
-                desc = tool.description.split('\n')[0][:60]
-                if len(tool.description.split('\n')[0]) > 60:
-                    desc += "..."
-                _info(f"  - {func_name}: {desc}")
-            except Exception:
-                _info(f"  - {func_name}")
-
-    _step("Reference in agent YAML:")
-    _info("Use the exact module path under tools/, e.g. <module>.<function> or <directory>.<module>.<function>")
+    connectors, _ = loader._read_connector_files()
+    connector_tools = {
+        key: sorted(TOOL_OPERATIONS.get(connector.type, ()))
+        for key, connector in connectors.items()
+    }
+    if any(connector_tools.values()):
+        _step("Connector tools:")
+        for key, operations in connector_tools.items():
+            if operations:
+                _info(f"connectors/{key}.yaml ({connectors[key].type}): {', '.join(operations)}")
+        _info("Reference them as connector:<key>.<tool>, or connector:<key>.* for all tools of a connector")
 
 
 # =============================================================================
@@ -1941,10 +1977,12 @@ def _compute_local_coverage(project_root: Path) -> dict:
 
         agent_name = agent.config.name
         agent_tools: set[str] = set()
+        refs_by_name: dict[str, str] = {}
         for tool in list(agent.tools) + list(agent.discoverable_tools):
             if tool.is_predefined and tool.name in DISCOVERY_MARKERS:
                 continue
             agent_tools.add(tool.ref or tool.name)
+            refs_by_name[tool.name] = tool.ref or tool.name
 
         suites = test_suites.get(agent_name, [])
         covered: set[str] = set()
@@ -1964,6 +2002,8 @@ def _compute_local_coverage(project_root: Path) -> dict:
                 ]
                 expected_refs.extend(case.expected_tool_call_order)
                 for ref in expected_refs:
+                    # Connector tools can be expected by the name the model sees: <key>__<tool>.
+                    ref = refs_by_name.get(ref, ref)
                     if ref in agent_tools:
                         covered.add(ref)
                         continue

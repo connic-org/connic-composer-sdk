@@ -1296,6 +1296,176 @@ def test_api_spec_tool_reference_errors_are_reported_with_actionable_messages(tm
     assert "billing-assistant" in loader._load_errors[0]
 
 
+def test_connector_tool_refs_resolve_against_the_connector_type(tmp_path):
+    write_file(tmp_path / "connectors" / "support-bot.yaml", "type: telegram\nconnection: support-bot\n")
+    write_file(
+        tmp_path / "agents" / "moderator.yaml",
+        """
+        version: "1.0"
+        name: moderator
+        model: openai/gpt-5.2
+        description: Moderates the support chat.
+        system_prompt: Keep the chat friendly.
+        tools:
+          - connector:support-bot.get_chat
+          - connector:support-bot.delete_message: context.user.role == 'admin'
+          - connector:helpdesk.get_issue
+        discoverable_tools:
+          - connector:support-bot.get_chat_*
+        approval:
+          tools:
+            - connector:support-bot.delete_message
+        """,
+    )
+
+    loader = ProjectLoader(str(tmp_path), connector_types={"helpdesk": "jira"})
+    agent = loader.load_agent("moderator")
+
+    assert loader._load_errors == []
+    assert loader._connector_tool_warnings == []
+    assert [(tool.name, tool.ref, tool.condition) for tool in agent.tools if tool.ref.startswith("connector:")] == [
+        ("support-bot__get_chat", "connector:support-bot.get_chat", None),
+        ("support-bot__delete_message", "connector:support-bot.delete_message", "context.user.role == 'admin'"),
+        ("helpdesk__get_issue", "connector:helpdesk.get_issue", None),
+    ]
+    assert all(tool.is_predefined and tool.func is None for tool in agent.tools)
+    assert [(tool.name, tool.ref) for tool in agent.discoverable_tools] == [
+        ("support-bot__get_chat_administrators", "connector:support-bot.get_chat_administrators"),
+        ("support-bot__get_chat_member", "connector:support-bot.get_chat_member"),
+    ]
+    assert agent.config.approval.tools == ["connector:support-bot.delete_message"]
+
+
+def test_connector_tool_refs_to_keys_outside_connectors_are_kept_with_warnings(tmp_path):
+    write_file(tmp_path / "connectors" / "alerts.yaml", "type: telegram\n")
+    write_file(
+        tmp_path / "agents" / "triage.yaml",
+        """
+        version: "1.0"
+        name: triage
+        model: openai/gpt-5.2
+        description: Triages tickets from a dashboard connector.
+        system_prompt: Triage the ticket.
+        tools:
+          - connector:helpdesk.any_operation
+          - connector:helpdesk.get_*
+          - connector:alerts.get_chat
+        """,
+    )
+
+    loader = ProjectLoader(str(tmp_path))
+    agent = loader.load_agent("triage")
+
+    assert loader._load_errors == []
+    assert [(tool.name, tool.ref) for tool in agent.tools] == [
+        ("helpdesk__any_operation", "connector:helpdesk.any_operation"),
+        ("helpdesk__get_*", "connector:helpdesk.get_*"),
+        ("alerts__get_chat", "connector:alerts.get_chat"),
+    ]
+    assert loader._connector_tool_warnings == [
+        "connector:helpdesk.any_operation: connector 'helpdesk' isn't in connectors/; the deploy checks it",
+        "connector:helpdesk.get_*: connector 'helpdesk' isn't in connectors/; the deploy checks it",
+    ]
+    loader.load_connectors([agent])
+    assert len(loader._load_errors) == 1
+    assert loader._load_errors[0].startswith("Failed to load connector: connectors/alerts.yaml:")
+    assert "telegram connectors need a connection" in loader._load_errors[0]
+
+
+@pytest.mark.parametrize(
+    ("environment", "dev", "deployed"),
+    [("Production", False, True), ("Staging", False, False), ("dev-alice", True, True), (None, False, True)],
+    ids=["listed", "not-listed", "dev-rules", "local-lint"],
+)
+def test_connector_tool_refs_resolve_only_to_files_deployed_to_the_environment(tmp_path, environment, dev, deployed):
+    write_file(
+        tmp_path / "connectors" / "support-bot.yaml",
+        "type: telegram\nconnection: support-bot\nenvironments:\n  Production: {}\ndev: {}\n",
+    )
+    write_file(
+        tmp_path / "agents" / "moderator.yaml",
+        """
+        version: "1.0"
+        name: moderator
+        model: openai/gpt-5.2
+        description: Moderates the support chat.
+        system_prompt: Keep the chat friendly.
+        tools:
+          - connector:support-bot.get_chat
+        """,
+    )
+
+    loader = ProjectLoader(str(tmp_path), connector_types={}, environment=environment, dev=dev)
+    agents = loader.load_agents()
+
+    if deployed:
+        assert loader._load_errors == []
+        assert [tool.ref for tool in agents[0].tools] == ["connector:support-bot.get_chat"]
+    else:
+        assert agents[0].tools == []
+        assert len(loader._load_errors) == 1
+        assert "Connector 'support-bot' in connectors/support-bot.yaml isn't deployed to this environment" in (
+            loader._load_errors[0]
+        )
+
+
+@pytest.mark.parametrize(
+    ("tool_ref", "expected_error"),
+    [
+        ("connector:support-bot.send_invoice", "Tool 'send_invoice' not found in telegram connector 'support-bot'"),
+        ("connector:support-bot.refund_*", "Wildcard 'connector:support-bot.refund_*' matched no tools"),
+        ("connector:support-bot", "Invalid connector tool reference 'connector:support-bot'"),
+        ("connector:missing.get_chat", "Connector 'missing' not found in connectors/ or the environment"),
+        (f"connector:{'a' * 56}.get_chat", f"The model sees this tool as '{'a' * 56}__get_chat', 66 characters (max: 64)"),
+    ],
+)
+def test_connector_tool_reference_errors_are_reported(tmp_path, tool_ref, expected_error):
+    write_file(tmp_path / "connectors" / "support-bot.yaml", "type: telegram\nconnection: support-bot\n")
+    write_file(
+        tmp_path / "agents" / "moderator.yaml",
+        f"""
+        version: "1.0"
+        name: moderator
+        model: openai/gpt-5.2
+        description: Moderates the support chat.
+        system_prompt: Keep the chat friendly.
+        tools:
+          - {tool_ref}
+        """,
+    )
+
+    loader = ProjectLoader(str(tmp_path), connector_types={"a" * 56: "telegram"})
+    agents = loader.load_agents()
+
+    assert [agent.tools for agent in agents] == [[]]
+    assert len(loader._load_errors) == 1
+    assert expected_error in loader._load_errors[0]
+
+
+def test_connector_tool_name_collides_with_a_local_tool(tmp_path):
+    write_file(tmp_path / "connectors" / "support_bot.yaml", "type: telegram\nconnection: support-bot\n")
+    write_file(tmp_path / "tools" / "chats.py", "def support_bot__get_chat(chat_id: int) -> dict:\n    return {}")
+    write_file(
+        tmp_path / "agents" / "moderator.yaml",
+        """
+        version: "1.0"
+        name: moderator
+        model: openai/gpt-5.2
+        description: Moderates the support chat.
+        system_prompt: Keep the chat friendly.
+        tools:
+          - chats.support_bot__get_chat
+          - connector:support_bot.get_chat
+        """,
+    )
+
+    loader = ProjectLoader(str(tmp_path))
+
+    assert loader.load_agents() == []
+    assert "Agent exposes duplicate tool names" in loader._load_errors[0]
+    assert "'support_bot__get_chat' via chats.support_bot__get_chat, connector:support_bot.get_chat" in loader._load_errors[0]
+
+
 def test_guardrail_config_loads_documented_support_baseline(tmp_path):
     write_file(
         tmp_path / "agents" / "support-agent.yaml",
@@ -1709,6 +1879,7 @@ def test_tool_agent_with_invalid_tool_reports_error(tmp_path):
     [
         ("trigger_agent", "Predefined tool 'trigger_agent' is not allowed"),
         ("api:billing.create_invoice", "API spec tool 'api:billing.create_invoice' is not allowed"),
+        ("connector:support-bot.get_chat", "Connector tool 'connector:support-bot.get_chat' is not allowed"),
         ("notifier.*", "Wildcard 'notifier.*' is not allowed"),
     ],
 )

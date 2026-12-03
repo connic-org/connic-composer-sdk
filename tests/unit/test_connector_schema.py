@@ -1,10 +1,11 @@
 from textwrap import dedent
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from connic import cli
-from connic.connector_fields import check_config
+from connic.connector_fields import check_config, check_entry
 from connic.connector_schema import ConnectorFile
 from connic.loader import ProjectLoader
 
@@ -65,15 +66,14 @@ def test_loads_connector_with_environment_overrides(tmp_path):
         tmp_path / "connectors" / "order-events.yaml",
         """
         type: kafka
-        mode: inbound
         connection: orders-kafka-staging
         bridge: staging-cluster
         config:
           topic: ${ORDER_EVENTS_TOPIC}
           auto_offset_reset: latest
-        agents:
+        triggers:
           - order-processor
-          - name: audit-logger
+          - agent: audit-logger
             files_required: true
         environments:
           Staging:
@@ -94,9 +94,9 @@ def test_loads_connector_with_environment_overrides(tmp_path):
     assert staging["connection"] == "orders-kafka-staging"
     assert staging["bridge"] == "staging-cluster"
     assert staging["config"] == {"topic": "${ORDER_EVENTS_TOPIC}", "auto_offset_reset": "latest"}
-    assert [(link.name, link.files_required) for link in staging["agents"]] == [
-        ("order-processor", False),
-        ("audit-logger", True),
+    assert staging["triggers"] == [
+        {"agent": "order-processor", "settings": {}, "files_required": False},
+        {"agent": "audit-logger", "settings": {}, "files_required": True},
     ]
     production = order_events.for_environment("Production")
     assert production["name"] == "Order events (prod)"
@@ -110,101 +110,152 @@ def test_loads_connector_with_environment_overrides(tmp_path):
     assert order_events.for_environment("Development") is None
 
 
-def test_connector_without_environments_deploys_everywhere_with_defaults():
-    webhook = connector(type="webhook", mode="sync", agents=["order-processor"])
+def test_new_shape_file_validates_and_normalizes():
+    bot = connector(
+        type="telegram",
+        name="Support bot",
+        connection="support-bot",
+        triggers=[{"agent": "order-processor", "allowed_user_ids": ["123456789"], "files_required": True}],
+        results=[
+            "order-processor",
+            {"agent": "audit-logger", "chat_id": "${AUDIT_CHAT_ID}", "source": ["order-events", "acme-jira"]},
+        ],
+    )
+
+    assert bot.for_environment("Production") == {
+        "key": "order-events",
+        "type": "telegram",
+        "name": "Support bot",
+        "connection": "support-bot",
+        "bridge": None,
+        "domain": None,
+        "config": {},
+        "triggers": [{"agent": "order-processor", "settings": {"allowed_user_ids": ["123456789"]}, "files_required": True}],
+        "results": [
+            {"agent": "order-processor", "settings": {}, "source": None},
+            {"agent": "audit-logger", "settings": {"chat_id": "${AUDIT_CHAT_ID}"}, "source": ["order-events", "acme-jira"]},
+        ],
+        "calls": [],
+        "actions": [],
+        "apps_only": False,
+    }
+    assert bot.deprecations() == []
+
+
+def test_connector_without_entries_or_environments_deploys_everywhere_with_defaults():
+    webhook = connector(type="webhook", config={"sync": True}, triggers=["order-processor"])
+    # Without triggers, results or calls a connector only serves its tools.
+    jira = connector(type="jira", connection="acme-jira")
 
     assert webhook.type == "http"
     assert webhook.for_environment("Production")["name"] == "order-events"
-    assert connector(type="cron", config={"schedule": "0 2 * * *"}, agents=["order-processor"]).mode == "inbound"
+    assert check_config("http", webhook.config)["sync"] is True
+    assert (jira.for_environment("Production")["triggers"], jira.for_environment("Production")["results"]) == ([], [])
 
 
 def test_dev_environments_get_the_dev_overrides_unless_environments_names_them():
     kafka = connector(
         type="kafka",
-        mode="inbound",
         connection="orders-kafka-staging",
         config={"topic": "orders"},
-        agents=["order-processor"],
-        environments={"Production": {"config": {"group_id": "prod"}}, "Sandbox": {"config": {"group_id": "sandbox"}}},
-        dev={"config": {"group_id": "dev"}},
+        triggers=["order-processor"],
+        results=["audit-logger"],
+        environments={
+            "Production": {"config": {"group_id": "prod"}},
+            "Sandbox": {"config": {"group_id": "sandbox"}, "triggers": ["audit-logger"]},
+        },
+        dev={"config": {"group_id": "dev"}, "results": []},
     )
 
-    assert kafka.for_environment("test-quick-fox-1a2b", dev=True)["config"] == {"topic": "orders", "group_id": "dev"}
-    assert kafka.for_environment("Sandbox", dev=True)["config"]["group_id"] == "sandbox"
+    dev = kafka.for_environment("test-quick-fox-1a2b", dev=True)
+    assert dev["config"] == {"topic": "orders", "group_id": "dev"}
+    assert ([trigger["agent"] for trigger in dev["triggers"]], dev["results"]) == (["order-processor"], [])
+    sandbox = kafka.for_environment("Sandbox", dev=True)
+    assert sandbox["config"]["group_id"] == "sandbox"
+    assert [trigger["agent"] for trigger in sandbox["triggers"]] == ["audit-logger"]
+    assert [result["agent"] for result in sandbox["results"]] == ["audit-logger"]
     assert kafka.for_environment("Staging") is None
     assert kafka.model_copy(update={"dev": None}).for_environment("test-quick-fox-1a2b", dev=True) is None
     with pytest.raises(ValidationError, match="dev: config.connection_id isn't allowed; use connection instead"):
         connector(
             type="kafka",
-            mode="inbound",
             connection="orders-kafka",
             config={"topic": "orders"},
-            agents=["order-processor"],
+            triggers=["order-processor"],
             dev={"config": {"connection_id": "abc"}},
         )
-
-
-def test_outbound_link_settings():
-    outbound = connector(
-        type="kafka",
-        mode="outbound",
-        connection="orders-kafka",
-        config={"topic": "order-results"},
-        agents=[
-            {"name": "order-processor", "outbound": {"usage": "middleware", "action_name": "publish_order"}},
-            {"name": "audit-logger", "outbound": {"usage": "automatic", "source": ["order-events"]}},
-        ],
-    )
-
-    links = outbound.for_environment("Production")["agents"]
-    assert links[0].outbound.action_name == "publish_order"
-    assert links[1].outbound.source == ["order-events"]
 
 
 @pytest.mark.parametrize(
     "data,message",
     [
-        ({"type": "github", "mode": "inbound", "config": {"repository": "acme/api"}}, "github connectors need a connection"),
+        ({"type": "github", "config": {"repository": "acme/api"}}, "github connectors need a connection"),
         ({"type": "discord"}, "unknown connector type 'discord'"),
-        ({"type": "kafka", "connection": "orders-kafka"}, "mode is required for kafka connectors"),
-        ({"type": "cron", "mode": "outbound"}, "cron connectors support mode inbound, not 'outbound'"),
-        ({"type": "webhook", "mode": "sync", "config": {"secret": "abc"}}, "config.secret is generated by connic"),
-        ({"type": "kafka", "mode": "inbound", "connection": "orders-kafka", "config": {"bridge_id": "b"}},
+        ({"type": "webhook", "config": {"secret": "abc"}}, "config.secret is generated by connic"),
+        ({"type": "kafka", "connection": "orders-kafka", "config": {"topic": "t", "bridge_id": "b"}},
          "config.bridge_id isn't allowed; set the Bridge on the connection instead"),
-        ({"type": "webhook", "mode": "outbound", "config": {"outbound_url": "https://e.com", "bridge_id": "b"}},
+        ({"type": "webhook", "config": {"outbound_url": "https://e.com", "bridge_id": "b"}},
          "config.bridge_id isn't allowed; use bridge instead"),
         ({"type": "cron", "config": {"_pause_reason": "x"}}, "config._pause_reason is reserved for connic"),
-        ({"type": "kafka", "mode": "inbound"}, "kafka connectors need a connection"),
+        ({"type": "kafka", "config": {"topic": "t"}}, "kafka connectors need a connection"),
         ({"type": "cron", "connection": "orders-kafka"}, "cron connectors don't use a connection"),
         ({"type": "cron", "bridge": "cluster"}, "cron connectors don't support a bridge"),
         ({"type": "cron", "domain": "hooks.example.com"}, "cron connectors don't support a custom domain"),
-        ({"type": "telegram", "mode": "inbound", "domain": "hooks.example.com"},
+        ({"type": "telegram", "connection": "support-bot", "domain": "hooks.example.com"},
          "telegram connectors don't support a custom domain"),
         ({"type": "cron", "config": {"prompt": "${context.user}"}}, "is not a variable reference"),
         ({"type": "cron", "config": {"prompt": "${TOPIC"}}, "unterminated '${' variable reference"),
         ({"type": "cron", "name": "Orders ${ENV}"}, "name can't use ${...}"),
+        ({"type": "cron", "config": {"schedule": "0 2 * * *"}, "triggers": ["${AGENT}"]}, "agent name can't use ${...}"),
+        ({"type": "webhook", "triggers": ["order-processor", "order-processor"]},
+         "triggers: agent 'order-processor' is listed twice"),
+        ({"type": "webhook", "triggers": [{"name": "order-processor"}]}, "Field required"),
+        ({"type": "cron", "environments": {}}, "environments must list at least one environment"),
+        ({"type": "cron", "schedule": "* * * * *"}, "Extra inputs are not permitted"),
+        ({"type": "webhook", "name": "x" * 201}, "String should have at most 200 characters"),
+        ({"type": "cron", "config": {"schedule": "0 2 * * *"},
+          "triggers": [{"agent": "order-processor", "files_required": True}]},
+         "triggers: agent 'order-processor': cron connectors don't receive files, so files_required can't be true"),
+        ({"type": "cron", "config": {"schedule": "0 2 * * *"}, "results": ["order-processor"]},
+         "cron connectors can't send results"),
+        ({"type": "telegram", "connection": "support-bot", "calls": ["order-processor"]},
+         "telegram connectors can't place calls"),
+        ({"type": "webhook", "config": {"outbound_url": "https://e.com"},
+          "results": [{"agent": "order-processor", "source": []}]},
+         "results: agent 'order-processor': source must list at least one connector key"),
+        ({"type": "webhook", "config": {"outbound_url": "https://e.com"},
+          "results": [{"agent": "order-processor", "source": ["orders", "orders"]}]},
+         "results: agent 'order-processor': source lists 'orders' twice"),
+        # Files in the old shape
+        ({"type": "kafka", "connection": "orders-kafka", "agents": ["order-processor"]},
+         "mode is required for kafka connectors"),
+        ({"type": "cron", "mode": "outbound", "agents": ["order-processor"]},
+         "cron connectors support mode inbound, not 'outbound'"),
+        ({"type": "jira", "mode": "tools", "connection": "acme-jira", "agents": ["order-processor"]},
+         "jira connectors support mode inbound, outbound, not 'tools'"),
         ({"type": "webhook", "mode": "sync", "agents": []}, "link at least one agent"),
         ({"type": "webhook", "mode": "sync", "agents": ["order-processor", "order-processor"]},
          "agent 'order-processor' is linked twice"),
         ({"type": "webhook", "mode": "sync",
           "agents": [{"name": "order-processor", "outbound": {"usage": "automatic"}}]},
          "outbound settings need an outbound connector"),
-        ({"type": "webhook", "mode": "outbound",
+        ({"type": "webhook", "mode": "outbound", "config": {"outbound_url": "https://e.com"},
           "agents": [{"name": "order-processor", "outbound": {"usage": "middleware"}}]},
          "action_name must start with a lowercase letter"),
-        ({"type": "cron", "environments": {}}, "environments must list at least one environment"),
-        ({"type": "cron", "schedule": "* * * * *"}, "Extra inputs are not permitted"),
-        ({"type": "webhook", "mode": "sync", "name": "x" * 201}, "String should have at most 200 characters"),
-        ({"type": "cron", "config": {"schedule": "0 2 * * *"},
-          "agents": [{"name": "order-processor", "files_required": True}]},
-         "agent 'order-processor': cron connectors don't receive files, so files_required can't be true"),
         ({"type": "webhook", "mode": "outbound", "config": {"outbound_url": "https://e.com"},
           "agents": [{"name": "order-processor", "files_required": True}]},
          "agent 'order-processor': outbound connectors don't receive files"),
+        # Both shapes in one file
+        ({"type": "cron", "mode": "inbound", "config": {"schedule": "0 2 * * *"}, "triggers": ["order-processor"]},
+         "the file mixes mode and agents with triggers, results and calls"),
+        ({"type": "cron", "config": {"schedule": "0 2 * * *"}, "triggers": ["order-processor"],
+          "environments": {"Production": {"agents": ["audit-logger"]}}},
+         "the file mixes mode and agents with triggers, results and calls"),
     ],
 )
 def test_rejects_invalid_connector(data, message):
-    data.setdefault("agents", ["order-processor"])
+    if not {"mode", "agents", "triggers", "results", "calls"} & set(data):
+        data = {**data, "triggers": ["order-processor"]}
 
     with pytest.raises(ValidationError) as exc_info:
         connector(**data)
@@ -216,9 +267,9 @@ def test_environment_override_is_validated():
     with pytest.raises(ValidationError) as exc_info:
         connector(
             type="kafka",
-            mode="inbound",
             connection="orders-kafka",
-            agents=["order-processor"],
+            config={"topic": "orders"},
+            triggers=["order-processor"],
             environments={"Production": {"config": {"connection_id": "abc"}}},
         )
 
@@ -230,6 +281,7 @@ def test_environment_override_is_validated():
 KAFKA = {"type": "kafka", "connection": "orders-kafka"}
 SQS = {"type": "sqs", "connection": "orders-sqs", "config": {"queue_url": "https://sqs.eu-central-1.amazonaws.com/1/q"}}
 TWILIO_SMS = {"type": "twilio_messaging", "connection": "twilio-main"}
+TELEGRAM = {"type": "telegram", "connection": "support-bot"}
 
 
 @pytest.mark.parametrize(
@@ -237,61 +289,65 @@ TWILIO_SMS = {"type": "twilio_messaging", "connection": "twilio-main"}
     [
         ({"type": "cron", "config": {"promt": "x"}}, "config.promt isn't a cron connector field"),
         ({"type": "cron", "config": {}}, "config.schedule is required"),
-        ({**KAFKA, "mode": "inbound", "config": {"topic": "t", "bootstrap_servers": "k:9092"}},
+        ({**KAFKA, "config": {"topic": "t", "bootstrap_servers": "k:9092"}},
          "config.bootstrap_servers belongs to the connection"),
-        ({"type": "webhook", "mode": "inbound", "domain": "hooks.example.com", "config": {"domain_id": "d"}},
+        ({"type": "webhook", "domain": "hooks.example.com", "config": {"domain_id": "d"}},
          "config.domain_id isn't allowed; use domain instead"),
-        ({"type": "webhook", "mode": "sync", "config": {"webhook_url": "https://x"}},
+        ({"type": "webhook", "config": {"webhook_url": "https://x"}},
          "config.webhook_url isn't a http connector field"),
-        ({"type": "webhook", "mode": "sync", "config": {"rate_limit_per_minute": 60}},
+        ({"type": "webhook", "config": {"rate_limit_per_minute": 60}},
          "config.rate_limit_per_minute isn't allowed; use config.rate_limit.total instead"),
-        ({"type": "webhook", "mode": "sync", "config": {"rate_limit": {"per_minute": 60}}},
+        ({"type": "webhook", "config": {"rate_limit": {"per_minute": 60}}},
          "config.rate_limit.per_minute isn't a rate limit field"),
-        # Keys that don't apply to the mode
-        ({"type": "webhook", "mode": "inbound", "config": {"outbound_url": "https://example.com/r"}},
-         "config.outbound_url only applies to outbound connectors"),
-        ({"type": "webhook", "mode": "outbound", "config": {"outbound_url": "https://example.com/r", "require_auth": False}},
-         "config.require_auth only applies to inbound or sync connectors"),
-        ({"type": "webhook", "mode": "outbound", "config": {"outbound_url": "https://e.com", "rate_limit": {"total": 5}}},
-         "config.rate_limit.total only applies to inbound or sync connectors"),
-        ({**KAFKA, "mode": "outbound", "config": {"topic": "t", "group_id": "g"}},
-         "config.group_id only applies to inbound connectors"),
-        ({**KAFKA, "mode": "outbound", "config": {"topic": "t", "auto_offset_reset": "earliest"}},
-         "config.auto_offset_reset only applies to inbound connectors"),
-        ({**SQS, "mode": "outbound", "config": {**SQS["config"], "max_messages": 5}},
-         "config.max_messages only applies to inbound connectors"),
-        ({**SQS, "mode": "inbound", "config": {**SQS["config"], "message_group_id": "g"}},
-         "config.message_group_id only applies to outbound connectors"),
-        ({"type": "email", "mode": "outbound", "connection": "smtp", "config": {"from_address": "a@b.c", "mailbox": "X"}},
-         "config.mailbox only applies to inbound connectors"),
-        ({"type": "email", "mode": "inbound", "connection": "imap", "config": {"default_to": "a@b.c"}},
-         "config.default_to only applies to outbound connectors"),
-        ({"type": "telegram", "mode": "inbound", "config": {"bot_token": "${BOT_TOKEN}", "chat_id": "-100"}},
-         "config.chat_id only applies to outbound connectors"),
-        ({"type": "telegram", "mode": "outbound", "config": {"bot_token": "${BOT_TOKEN}", "allowed_user_ids": "1"}},
-         "config.allowed_user_ids only applies to inbound connectors"),
-        ({**TWILIO_SMS, "mode": "inbound", "config": {"sender": "+4930123456", "to": "+4930654321"}},
-         "config.to only applies to outbound connectors"),
-        ({"type": "telnyx_messaging", "mode": "outbound", "connection": "telnyx",
-          "config": {"sender": "+4930123456", "whatsapp_template": {"name": "hi"}}},
-         "config.whatsapp_template only applies when config.channel is whatsapp"),
-        ({"type": "webhook", "mode": "sync", "bridge": "cluster"}, "http connectors use a bridge only in outbound mode"),
-        ({"type": "webhook", "mode": "outbound", "domain": "hooks.example.com", "config": {"outbound_url": "https://e.com"}},
-         "outbound connectors have no URL, so they can't use a custom domain"),
+        ({**KAFKA, "config": {"topic": "t", "sync": True}}, "config.sync isn't a kafka connector field"),
+        # Settings of triggers, results and calls sit on their entries
+        ({**SQS, "config": {**SQS["config"], "message_group_id": "g"}},
+         "config.message_group_id is a result setting; put it under results"),
+        ({"type": "s3", "config": {"bucket_name": "b", "prefix": "in/"}},
+         "config.prefix is a trigger setting; put it under triggers"),
+        ({**TELEGRAM, "config": {"allowed_user_ids": "1"}},
+         "config.allowed_user_ids is a trigger setting; put it under triggers"),
+        ({**TELEGRAM, "results": [{"agent": "order-processor", "allowed_user_ids": ["1"]}]},
+         "results: agent 'order-processor': allowed_user_ids is a trigger setting; put it under triggers"),
+        ({"type": "s3", "config": {"bucket_name": "b"}, "triggers": [{"agent": "order-processor", "bucket_name": "c"}]},
+         "triggers: agent 'order-processor': bucket_name is a connector setting; put it under config"),
+        ({**TELEGRAM, "triggers": [{"agent": "order-processor", "colour": "red"}]},
+         "triggers: agent 'order-processor': colour isn't a telegram trigger field"),
+        ({**TELEGRAM, "triggers": [{"agent": "order-processor", "bot_token": "${BOT_TOKEN}"}]},
+         "triggers: agent 'order-processor': bot_token belongs to the connection"),
+        ({"type": "telnyx_messaging", "connection": "telnyx", "config": {"sender": "+4930123456"},
+          "results": [{"agent": "order-processor", "whatsapp_template": {"name": "hi"}}]},
+         "results: agent 'order-processor': whatsapp_template only applies when config.channel is whatsapp"),
+        # Connector settings that some sections need, and settings each entry needs
+        ({"type": "webhook", "results": ["order-processor"]}, "config.outbound_url is required for results"),
+        ({"type": "email", "connection": "smtp", "results": ["order-processor"]},
+         "config.from_address is required for results"),
+        ({"type": "postgres", "connection": "db"}, "config.channel is required for triggers"),
+        ({"type": "rabbitmq", "connection": "mq"}, "config.queue is required for triggers"),
+        ({"type": "azure_service_bus", "connection": "sb", "config": {"entity_type": "topic", "topic": "orders"}},
+         "config.subscription is required for triggers"),
+        ({"type": "mqtt", "connection": "mq", "results": ["order-processor"]},
+         "results: agent 'order-processor': topic is required"),
+        ({"type": "jira", "connection": "acme-jira", "triggers": [{"agent": "order-processor", "events": ["jira:issue_created"]}]},
+         "triggers: agent 'order-processor': jql is required"),
+        ({"type": "webhook", "bridge": "cluster"}, "http connectors use a bridge only to reach config.outbound_url"),
         # Values that don't match the field type
         ({"type": "websocket", "config": {"session_timeout": "soon"}}, "config.session_timeout must be a whole number"),
         ({"type": "websocket", "config": {"session_timeout": 10}}, "config.session_timeout must be between 60 and 86400"),
-        ({"type": "webhook", "mode": "sync", "config": {"rate_limit": {"total": 5000}}},
+        ({"type": "webhook", "config": {"rate_limit": {"total": 5000}}},
          "config.rate_limit.total must be between 0 and 1000"),
-        ({"type": "webhook", "mode": "sync", "config": {"require_auth": "no"}}, "config.require_auth must be true or false"),
-        ({**KAFKA, "mode": "inbound", "config": {"topic": "t", "auto_offset_reset": "newest"}},
+        ({"type": "webhook", "config": {"require_auth": "no"}}, "config.require_auth must be true or false"),
+        ({"type": "webhook", "config": {"sync": "yes"}}, "config.sync must be true or false"),
+        ({**KAFKA, "config": {"topic": "t", "auto_offset_reset": "newest"}},
          "config.auto_offset_reset must be one of latest, earliest"),
-        ({"type": "telegram", "mode": "outbound", "config": {"bot_token": "${BOT_TOKEN}", "chat_id": 1.5}},
-         "config.chat_id must be a string; put values such as phone numbers and IDs in quotes"),
-        ({**TWILIO_SMS, "mode": "inbound", "config": {"sender": 4930123456}}, "config.sender must be a string"),
-        ({"type": "telegram", "mode": "inbound", "config": {"bot_token": "${BOT_TOKEN}", "allowed_user_ids": [123]}},
-         "config.allowed_user_ids[0] must be a string; put it in quotes"),
-        ({"type": "twilio", "connection": "twilio-main", "config": {"phone_number": 4930123456}, "agents": ["phone-agent"]},
+        ({**TELEGRAM, "results": [{"agent": "order-processor", "chat_id": 1.5}]},
+         "results: agent 'order-processor': chat_id must be a string; put values such as phone numbers and IDs in quotes"),
+        ({**TWILIO_SMS, "config": {"sender": 4930123456}}, "config.sender must be a string"),
+        ({**TELEGRAM, "triggers": [{"agent": "order-processor", "allowed_user_ids": [123]}]},
+         "triggers: agent 'order-processor': allowed_user_ids[0] must be a string; put it in quotes"),
+        ({**TELEGRAM, "results": [{"agent": "order-processor", "chat_id": "${CHAT"}]},
+         "results: agent 'order-processor': chat_id: unterminated '${' variable reference"),
+        ({"type": "twilio", "connection": "twilio-main", "config": {"phone_number": 4930123456}, "triggers": ["phone-agent"]},
          "config.phone_number must be a string"),
         ({"type": "stripe", "config": {"webhook_secret": "whsec_literal"}}, "config.webhook_secret is a secret"),
         # A sixth field would be read as seconds at the end, so "0 0 9 * * *" would run on the 9th.
@@ -300,31 +356,34 @@ TWILIO_SMS = {"type": "twilio_messaging", "connection": "twilio-main"}
         ({"type": "cron", "config": {"schedule": "@reboot"}}, "config.schedule must have five fields"),
         ({"type": "s3", "connection": "uploads", "config": {"bucket_name": "b", "include_content": True}},
          "config.region is required"),
-        ({"type": "s3", "config": {"bucket_name": "b", "region": "eu-central-1"}},
-         "config.region only applies when config.include_content is true"),
         ({"type": "s3", "config": {"bucket_name": "b", "include_content": True, "region": "eu-central-1"}},
          "s3 connectors need a connection to include file content"),
         ({"type": "s3", "config": {"bucket_name": "b", "aws_access_key_id": "AKIA"}},
          "config.aws_access_key_id belongs to the connection"),
-        ({**SQS, "mode": "inbound", "config": {**SQS["config"], "region": "eu-central-1"}},
+        ({**SQS, "config": {**SQS["config"], "region": "eu-central-1"}},
          "config.region isn't a sqs connector field"),
-        ({"type": "webhook", "mode": "sync", "config": {"rate_limit": {"per_key": 10}}},
+        ({"type": "webhook", "config": {"rate_limit": {"per_key": 10}}},
          "config.rate_limit.key is required when config.rate_limit.per_key is set"),
-        # Without a bridge, outbound webhooks send to a public HTTPS URL on port 443.
-        ({"type": "webhook", "mode": "outbound", "config": {"outbound_url": "http://example.com/r"}},
+        # Without a bridge, http connectors send results to a public HTTPS URL on port 443.
+        ({"type": "webhook", "config": {"outbound_url": "http://example.com/r"}, "results": ["order-processor"]},
          "config.outbound_url must be an https:// URL"),
-        ({"type": "webhook", "mode": "outbound", "config": {"outbound_url": "https://example.com:8443/r"}},
+        ({"type": "webhook", "config": {"outbound_url": "https://example.com:8443/r"}, "results": ["order-processor"]},
          "config.outbound_url must use port 443"),
-        ({"type": "webhook", "mode": "outbound", "config": {"outbound_url": "https://user:pw@example.com/r"}},
+        ({"type": "webhook", "config": {"outbound_url": "https://user:pw@example.com/r"}, "results": ["order-processor"]},
          "config.outbound_url must not include credentials"),
-        ({"type": "telegram", "mode": "inbound", "config": {"bot_token": "${BOT_TOKEN}", "allowed_user_ids": "123, alice"}},
-         "config.allowed_user_ids must list numeric Telegram user IDs such as 123456789; 'alice' isn't one"),
-        ({"type": "telegram", "mode": "outbound", "config": {"bot_token": "${BOT_TOKEN}", "chat_id": "@support"}},
-         "config.chat_id must be a numeric Telegram chat ID"),
+        ({**TELEGRAM, "triggers": [{"agent": "order-processor", "allowed_user_ids": "123, alice"}]},
+         "triggers: agent 'order-processor': allowed_user_ids must list numeric Telegram user IDs such as 123456789; "
+         "'alice' isn't one"),
+        ({**TELEGRAM, "results": [{"agent": "order-processor", "chat_id": "@support"}]},
+         "results: agent 'order-processor': chat_id must be a numeric Telegram chat ID"),
+        # The bot token moved to the Connection.
+        ({**TELEGRAM, "config": {"bot_token": "${BOT_TOKEN}"}}, "config.bot_token belongs to the connection"),
+        ({"type": "telegram", "results": ["order-processor"]}, "telegram connectors need a connection"),
     ],
 )
 def test_rejects_invalid_config(data, message):
-    data.setdefault("agents", ["order-processor"])
+    if not {"triggers", "results", "calls"} & set(data):
+        data = {**data, "triggers": ["order-processor"]}
 
     with pytest.raises(ValidationError) as exc_info:
         connector(**data)
@@ -336,7 +395,7 @@ def test_config_accepts_variables_quoted_numbers_and_null_as_unset():
     websocket = connector(
         type="websocket",
         config={"session_timeout": "${SESSION_TIMEOUT}", "max_messages_per_session": "50", "streaming": None},
-        agents=["order-processor"],
+        triggers=["order-processor"],
     )
 
     assert websocket.for_environment("Production")["config"] == {
@@ -347,16 +406,20 @@ def test_config_accepts_variables_quoted_numbers_and_null_as_unset():
 
 @pytest.mark.parametrize("schedule", ["0 9 * * 1-5", "*/15 * * * *", "@daily", "${NIGHTLY_SCHEDULE}"])
 def test_cron_schedule_has_five_fields_or_a_macro(schedule):
-    assert connector(type="cron", config={"schedule": schedule}, agents=["order-processor"]).mode == "inbound"
+    nightly = connector(type="cron", config={"schedule": schedule}, triggers=["order-processor"])
+
+    assert nightly.for_environment("Production")["config"]["schedule"] == schedule
 
 
 def test_s3_connectors_need_a_connection_and_region_only_for_file_content():
-    events_only = connector(type="s3", config={"bucket_name": "uploads"}, agents=["order-processor"])
+    events_only = connector(
+        type="s3", config={"bucket_name": "uploads"}, triggers=[{"agent": "order-processor", "prefix": "in/"}],
+    )
     with_content = connector(
         type="s3",
         connection="uploads-aws",
         config={"bucket_name": "uploads", "include_content": True, "region": "eu-central-1"},
-        agents=["order-processor"],
+        triggers=["order-processor"],
     )
 
     assert events_only.for_environment("Production")["connection"] is None
@@ -366,40 +429,44 @@ def test_s3_connectors_need_a_connection_and_region_only_for_file_content():
 
 def test_google_pubsub_connectors_need_a_connection_only_to_publish():
     push = connector(
-        type="google_pubsub", mode="inbound",
-        config={"push_service_account": "push@acme.iam.gserviceaccount.com"}, agents=["order-processor"],
+        type="google_pubsub", config={"push_service_account": "push@acme.iam.gserviceaccount.com"},
+        triggers=["order-processor"],
     )
     assert push.for_environment("Production")["connection"] is None
 
     with pytest.raises(ValidationError, match="google_pubsub connectors need a connection"):
         connector(
-            type="google_pubsub", mode="outbound", config={"topic": "projects/acme/topics/orders"},
-            agents=["order-processor"],
+            type="google_pubsub", results=[{"agent": "order-processor", "topic": "projects/acme/topics/orders"}],
         )
+
+
+def test_stripe_connectors_check_webhooks_without_a_connection():
+    webhooks = connector(type="stripe", config={"webhook_secret": "${STRIPE_WEBHOOK_SECRET}"}, triggers=["billing"])
+
+    assert webhooks.for_environment("Production")["connection"] is None
 
 
 def test_whatsapp_names_its_number_by_phone_number_id():
     # Telnyx files name the number as phone_number instead; WhatsApp's own setting must not be relocated.
     whatsapp = connector(
-        type="whatsapp", mode="inbound", connection="whatsapp-main", config={"phone_number_id": "106540352242922"},
-        agents=["order-processor"],
+        type="whatsapp", connection="whatsapp-main", config={"phone_number_id": "106540352242922"},
+        triggers=["order-processor"],
     )
 
     assert whatsapp.for_environment("Production")["config"]["phone_number_id"] == "106540352242922"
 
 
 def test_connector_level_bridge_and_s3_endpoint_are_deprecated_where_the_connection_holds_them():
-    kafka = connector(**KAFKA, mode="inbound", bridge="vpc", config={"topic": "orders"}, agents=["order-processor"])
+    kafka = connector(**KAFKA, bridge="vpc", config={"topic": "orders"}, triggers=["order-processor"])
     s3 = connector(
         type="s3",
         connection="minio",
         bridge="vpc",
         config={"bucket_name": "uploads", "endpoint_url": "http://minio.internal:9000"},
-        agents=["order-processor"],
+        triggers=["order-processor"],
     )
     webhook = connector(
-        type="webhook", mode="outbound", bridge="vpc", config={"outbound_url": "http://hooks.internal"},
-        agents=["order-processor"],
+        type="webhook", bridge="vpc", config={"outbound_url": "http://hooks.internal"}, results=["order-processor"],
     )
 
     assert kafka.deprecations() == [
@@ -411,62 +478,64 @@ def test_connector_level_bridge_and_s3_endpoint_are_deprecated_where_the_connect
         "config.endpoint_url is deprecated for s3 connectors",
     ]
     # The deploy compares the deprecated endpoint with the connection's, so the config check skips it.
-    assert "endpoint_url" not in check_config("s3", "inbound", s3.config)
+    assert "endpoint_url" not in check_config("s3", s3.config)
     assert webhook.deprecations() == []
 
 
 def test_outbound_url_rules_skip_bridges_and_variables():
     for bridge, url in ((None, "${RESULTS_URL}"), (None, "https://${RESULTS_HOST}:8443/r"), ("vpc", "http://hooks.internal:8080")):
-        hook = connector(type="webhook", mode="outbound", bridge=bridge, config={"outbound_url": url}, agents=["order-processor"])
+        hook = connector(type="webhook", bridge=bridge, config={"outbound_url": url}, results=["order-processor"])
         assert hook.for_environment("Production")["config"]["outbound_url"] == url
 
 
-def test_per_key_rate_limit_with_a_key_and_files_on_receiving_connectors_pass():
+def test_per_key_rate_limit_with_a_key_and_files_on_triggers_pass():
     hook = connector(
         type="webhook",
-        mode="sync",
         config={"rate_limit": {"key": "X-Customer-Id", "per_key": 10}},
-        agents=[{"name": "order-processor", "files_required": True}],
+        triggers=[{"agent": "order-processor", "files_required": True}],
     )
 
-    assert hook.for_environment("Production")["agents"][0].files_required is True
-    assert check_config("http", "sync", {"rate_limit": {"per_key": "${PER_KEY}"}})["rate_limit_per_key_per_minute"] == "${PER_KEY}"
+    assert hook.for_environment("Production")["triggers"][0]["files_required"] is True
+    assert check_config("http", {"rate_limit": {"per_key": "${PER_KEY}"}})["rate_limit_per_key_per_minute"] == "${PER_KEY}"
 
 
 def test_telegram_ids_accept_numbers_lists_and_variables():
-    inbound = {"bot_token": "${BOT_TOKEN}", "allowed_user_ids": ["123456789", "${SUPPORT_USER_ID}"]}
-    assert connector(type="telegram", mode="inbound", config=inbound, agents=["order-processor"])
-    outbound = {"bot_token": "${BOT_TOKEN}", "chat_id": "-1001234567890"}
-    assert connector(type="telegram", mode="outbound", config=outbound, agents=["order-processor"])
+    assert connector(
+        **TELEGRAM,
+        triggers=[{"agent": "order-processor", "allowed_user_ids": ["123456789", "${SUPPORT_USER_ID}"]}],
+        results=[{"agent": "order-processor", "chat_id": "-1001234567890"}],
+    )
+
+
+def test_telegram_files_from_before_connections_keep_the_token_in_config():
+    bot = connector(type="telegram", config={"bot_token": "${BOT_TOKEN}"}, triggers=["order-processor"])
+
+    assert check_config("telegram", bot.config, resolved=True)["bot_token"] == "${BOT_TOKEN}"
+    assert [warning.split(";")[0] for warning in bot.deprecations()] == [
+        "config.bot_token is deprecated for telegram connectors",
+    ]
 
 
 def test_telegram_chat_id_may_be_an_unquoted_number():
-    bot = connector(
-        type="telegram",
-        mode="outbound",
-        config={"bot_token": "${BOT_TOKEN}", "chat_id": -1001234567890},
-        agents=["order-processor"],
-    )
+    bot = connector(**TELEGRAM, results=[{"agent": "order-processor", "chat_id": -1001234567890}])
 
-    config = check_config("telegram", "outbound", {**bot.config, "bot_token": "123:abc"}, resolved=True)
-    assert config["chat_id"] == "-1001234567890"
+    settings = bot.for_environment("Production")["results"][0]["settings"]
+    assert check_entry("telegram", "result", settings, resolved=True)["chat_id"] == "-1001234567890"
 
 
 def test_override_null_removes_bridge_domain_and_config_keys():
     staging_only = connector(
         type="kafka",
-        mode="inbound",
         connection="orders-kafka",
         bridge="vpc",
         config={"topic": "orders", "group_id": "connic-orders"},
-        agents=["order-processor"],
+        triggers=["order-processor"],
         environments={"Production": None, "Staging": {"bridge": None, "config": {"group_id": None}}},
     )
     webhook = connector(
         type="webhook",
-        mode="sync",
         domain="hooks.example.com",
-        agents=["order-processor"],
+        triggers=["order-processor"],
         environments={"Staging": {"domain": None}},
     )
 
@@ -477,12 +546,12 @@ def test_override_null_removes_bridge_domain_and_config_keys():
     assert webhook.for_environment("Staging")["domain"] is None
 
     with pytest.raises(ValidationError) as exc_info:
-        connector(**{**KAFKA, "mode": "inbound", "config": {"topic": "t"}, "environments": {"Staging": {"connection": None}}})
+        connector(**KAFKA, config={"topic": "t"}, triggers=["order-processor"], environments={"Staging": {"connection": None}})
     assert "environment 'Staging': kafka connectors need a connection" in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
-    "config,agents,message",
+    "config,triggers,message",
     [
         ({}, ["phone-agent"], "config.phone_number is required"),
         ({"phone_number": "030123456"}, ["phone-agent"], "must be in E.164 format"),
@@ -490,14 +559,14 @@ def test_override_null_removes_bridge_domain_and_config_keys():
         ({"phone_number_sid": "PN123", "phone_number": "+4930123456"}, ["phone-agent"],
          "config.phone_number_sid isn't allowed; use config.phone_number instead"),
         ({"phone_number": "+4930123456"}, ["phone-agent", "order-processor"],
-         "twilio connectors link exactly one voice agent"),
-        ({"phone_number": "+4930123456", "allowed_callers": "+4930999\n030123"}, ["phone-agent"],
-         "config.allowed_callers must list E.164 numbers such as +4930123456; '030123' isn't one"),
+         "twilio connectors answer calls with one voice agent; list only one under triggers"),
+        ({"phone_number": "+4930123456"}, [{"agent": "phone-agent", "allowed_callers": "+4930999\n030123"}],
+         "triggers: agent 'phone-agent': allowed_callers must list E.164 numbers such as +4930123456; '030123' isn't one"),
     ],
 )
-def test_rejects_invalid_voice_connector(config, agents, message):
+def test_rejects_invalid_voice_connector(config, triggers, message):
     with pytest.raises(ValidationError) as exc_info:
-        connector(type="twilio", connection="twilio-main", config=config, agents=agents)
+        connector(type="twilio", connection="twilio-main", config=config, triggers=triggers)
 
     assert message in str(exc_info.value)
 
@@ -506,31 +575,31 @@ def test_voice_connector_accepts_number_from_variable():
     voice = connector(
         type="twilio",
         connection="twilio-main",
-        config={"phone_number": "${HOTLINE_NUMBER}", "allowed_callers": ["+4930999", "${OFFICE_NUMBER}"]},
-        agents=["phone-agent"],
+        config={"phone_number": "${HOTLINE_NUMBER}"},
+        triggers=[{"agent": "phone-agent", "allowed_callers": ["+4930999", "${OFFICE_NUMBER}"]}],
     )
 
-    assert voice.mode == "sync"
+    assert voice.for_environment("Production")["config"]["phone_number"] == "${HOTLINE_NUMBER}"
 
 
 @pytest.mark.parametrize(
-    "connector_type,config,error",
+    "connector_type,config,call,error",
     [
-        ("twilio", {"to": "+4915112345678", "ring_seconds": 40}, None),
-        ("twilio", {"ring_seconds": 121}, "ring_seconds"),
-        ("twilio", {"fallback_number": "+4930999"}, "fallback_number"),
-        ("twilio", {"allowed_callers": ["+4930999"]}, "allowed_callers only applies to sync connectors"),
-        ("telnyx", {"outbound_voice_profile_id": "1293384261075731499"}, None),
-        ("telnyx", {}, "outbound_voice_profile_id"),
+        ("twilio", {}, {"to": "+4915112345678", "ring_seconds": 40}, None),
+        ("twilio", {}, {"ring_seconds": 121}, "calls: agent 'phone-agent': ring_seconds must be between 5 and 120"),
+        ("twilio", {}, {"fallback_number": "+4930999"},
+         "calls: agent 'phone-agent': fallback_number is a trigger setting; put it under triggers"),
+        ("telnyx", {"outbound_voice_profile_id": "1293384261075731499"}, {}, None),
+        ("telnyx", {}, {}, "config.outbound_voice_profile_id is required for calls"),
     ],
 )
-def test_outbound_voice_connector_places_calls_with_its_own_settings(connector_type, config, error):
+def test_voice_number_answers_and_places_calls_with_their_own_settings(connector_type, config, call, error):
     data = dict(
-        type=connector_type, mode="outbound", connection="phones", agents=["phone-agent"],
-        config={"phone_number": "+4930123456", **config},
+        type=connector_type, connection="phones", config={"phone_number": "+4930123456", **config},
+        triggers=["phone-agent"], calls=[{"agent": "phone-agent", **call}],
     )
     if error is None:
-        assert connector(**data).mode == "outbound"
+        assert connector(**data).for_environment("Production")["calls"] == [{"agent": "phone-agent", "settings": call}]
     else:
         with pytest.raises(ValidationError, match=error):
             connector(**data)
@@ -546,7 +615,7 @@ def test_outbound_voice_connector_places_calls_with_its_own_settings(connector_t
     ],
 )
 def test_voice_connector_accepts_provider_number_ids(connector_type, phone_number, valid):
-    data = dict(type=connector_type, connection="phones", config={"phone_number": phone_number}, agents=["phone-agent"])
+    data = dict(type=connector_type, connection="phones", config={"phone_number": phone_number}, triggers=["phone-agent"])
 
     if valid:
         assert connector(**data).for_environment("Production")["config"]["phone_number"] == phone_number
@@ -555,21 +624,116 @@ def test_voice_connector_accepts_provider_number_ids(connector_type, phone_numbe
             connector(**data)
 
 
-def test_check_config_lists_ignored_fields_instead_of_failing():
+def test_check_config_and_check_entry_list_ignored_fields_instead_of_failing():
     ignored = []
-
     values = check_config(
-        "http",
-        "inbound",
-        {"require_auth": "false", "outbound_url": "https://example.com", "legacy": 1, "rate_limit": {"total": "5"}},
+        "email",
+        {"mark_as_read": "false", "default_to": "a@example.com", "legacy": 1},
         resolved=True,
         ignored=ignored,
     )
 
-    assert ignored == ["config.legacy", "config.outbound_url"]
-    assert values["require_auth"] is False
-    assert values["rate_limit_per_minute"] == 5
-    assert "outbound_url" not in values
+    assert ignored == ["config.default_to", "config.legacy"]
+    assert values["mark_as_read"] is False
+    assert "default_to" not in values
+
+    ignored = []
+    settings = check_entry("telegram", "result", {"chat_id": -100, "allowed_user_ids": "1"}, resolved=True, ignored=ignored)
+    assert (settings, ignored) == ({"chat_id": "-100"}, ["allowed_user_ids"])
+
+
+@pytest.mark.parametrize(
+    ("connector_type", "level", "settings", "config", "expected"),
+    [
+        ("jira", "result", {"project_key": "SUP"}, None, {"project_key": "SUP", "issue_type": "Task"}),
+        ("twilio", "call", {"ring_seconds": "40"}, None, {"ring_seconds": 40}),
+        ("telnyx_messaging", "result", {"whatsapp_template": {"name": "hi"}}, {"channel": "whatsapp"},
+         {"whatsapp_template": {"name": "hi"}}),
+        ("telnyx_messaging", "result", {"whatsapp_template": {"name": "hi"}}, {"channel": "sms"},
+         "whatsapp_template only applies when config.channel is whatsapp"),
+        ("jira", "trigger", {}, None, "jql is required"),
+        ("s3", "trigger", {"event_types": "deleted"}, None, "event_types must be one of created, all"),
+        ("telegram", "result", {"allowed_user_ids": "1"}, None,
+         "allowed_user_ids is a trigger setting; put it under triggers"),
+    ],
+    ids=["defaults", "number", "condition-met", "condition-unmet", "required", "option", "other-level"],
+)
+def test_check_entry_checks_the_settings_of_one_entry(connector_type, level, settings, config, expected):
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            check_entry(connector_type, level, settings, config=config, resolved=True)
+    else:
+        assert check_entry(connector_type, level, settings, config=config, resolved=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ({**TELEGRAM, "mode": "inbound", "config": {"allowed_user_ids": ["123456789"]},
+          "agents": ["order-processor", {"name": "audit-logger", "files_required": True}]},
+         {"config": {}, "triggers": [
+             {"agent": "order-processor", "settings": {"allowed_user_ids": ["123456789"]}, "files_required": False},
+             {"agent": "audit-logger", "settings": {"allowed_user_ids": ["123456789"]}, "files_required": True},
+         ], "results": []}),
+        ({**TELEGRAM, "mode": "outbound", "config": {"chat_id": "-100"}, "agents": [
+            "order-processor", {"name": "audit-logger", "outbound": {"usage": "automatic", "source": ["support"]}},
+        ]},
+         {"config": {}, "triggers": [], "results": [
+             {"agent": "order-processor", "settings": {"chat_id": "-100"}, "source": None},
+             {"agent": "audit-logger", "settings": {"chat_id": "-100"}, "source": ["support"]},
+         ]}),
+        ({"type": "webhook", "mode": "outbound", "config": {"outbound_url": "https://example.com/r"},
+          "agents": [{"name": "order-processor", "outbound": {"usage": "agent_tool", "action_name": "notify"}}]},
+         {"config": {"outbound_url": "https://example.com/r"}, "results": [], "actions": [
+             {"agent": "order-processor", "outbound": {"usage": "agent_tool", "action_name": "notify"}, "settings": {}},
+         ]}),
+        ({"type": "webhook", "mode": "sync", "config": {"http_status_field": "status"}, "agents": ["order-processor"]},
+         {"config": {"http_status_field": "status", "sync": True},
+          "triggers": [{"agent": "order-processor", "settings": {}, "files_required": False}]}),
+        ({"type": "mcp", "mode": "inbound", "agents": ["order-processor"]}, {"config": {"sync": False}}),
+        ({"type": "twilio", "mode": "outbound", "connection": "twilio-main",
+          "config": {"phone_number": "+4930123456", "to": "+4915112345678", "ring_seconds": 40}, "agents": ["phone-agent"]},
+         {"config": {"phone_number": "+4930123456"}, "triggers": [],
+          "calls": [{"agent": "phone-agent", "settings": {"to": "+4915112345678", "ring_seconds": 40}}]}),
+        # Voice files from before outbound calls name no mode; they answer calls.
+        ({"type": "twilio", "connection": "twilio-main", "config": {"phone_number": "+4930123456", "max_wait_seconds": 10},
+          "agents": ["phone-agent"]},
+         {"triggers": [{"agent": "phone-agent", "settings": {"max_wait_seconds": 10}, "files_required": False}], "calls": []}),
+    ],
+    ids=["inbound", "automatic-outbound", "agent-tool", "sync", "mcp-inbound", "outbound-voice", "voice-without-mode"],
+)
+def test_old_shape_files_convert_with_a_deprecation_warning(data, expected):
+    old = connector(**data)
+
+    spec = old.for_environment("Production")
+    assert {key: spec[key] for key in expected} == expected
+    assert "mode and agents are deprecated" in old.deprecations()[0]
+    assert "April 30, 2027" in old.deprecations()[0]
+
+
+@pytest.mark.parametrize(
+    ("base", "old"),
+    [
+        (TELEGRAM, {"mode": "inbound", "config": {"allowed_user_ids": ["123456789"]},
+                    "agents": ["order-processor", {"name": "audit-logger", "files_required": True}]}),
+        (TELEGRAM, {"mode": "outbound", "config": {"chat_id": "-100"},
+                    "agents": [{"name": "order-processor", "outbound": {"usage": "automatic", "source": ["support"]}}]}),
+        ({"type": "webhook"}, {"mode": "sync", "agents": ["order-processor"]}),
+        ({"type": "twilio", "connection": "twilio-main", "config": {"phone_number": "+4930123456"}},
+         {"mode": "outbound", "config": {"phone_number": "+4930123456", "to": "+4915112345678"}, "agents": ["phone-agent"]}),
+    ],
+    ids=["inbound", "outbound", "sync", "outbound-voice"],
+)
+def test_old_shape_deprecation_shows_a_file_that_deploys_the_same(base, old):
+    legacy = connector(**{**base, **old})
+
+    warning = legacy.deprecations()[0]
+    shown = yaml.safe_load("\n".join(line[2:] for line in warning.splitlines() if line.startswith("  ")))
+    config = {**base.get("config", {}), **shown.pop("config", {})}
+    rewritten = connector(**{**base, "config": config}, **shown)
+
+    assert rewritten.specs() == legacy.specs()
+    assert rewritten.deprecations() == []
 
 
 def test_project_without_connectors_directory_declares_none(tmp_path):
@@ -578,7 +742,7 @@ def test_project_without_connectors_directory_declares_none(tmp_path):
     assert load(tmp_path) == ({}, [])
 
 
-def test_loader_checks_links_names_and_file_layout(tmp_path):
+def test_loader_checks_agents_names_and_file_layout(tmp_path):
     write_agents(tmp_path)
     write_file(
         tmp_path / "connectors" / "hotline.yaml",
@@ -587,23 +751,22 @@ def test_loader_checks_links_names_and_file_layout(tmp_path):
         connection: twilio-main
         config:
           phone_number: "+4930123456"
-        agents:
+        triggers:
           - order-processor
+        calls:
+          - audit-logger
         """,
     )
     write_file(
         tmp_path / "connectors" / "results.yaml",
         """
         type: webhook
-        mode: outbound
         name: hotline
         config:
           outbound_url: https://example.com/results
-        agents:
-          - name: missing-agent
-            outbound:
-              usage: automatic
-              source: [unknown-source]
+        results:
+          - agent: missing-agent
+            source: [unknown-source]
         environments:
           Production: {}
         """,
@@ -620,9 +783,10 @@ def test_loader_checks_links_names_and_file_layout(tmp_path):
         "connectors/legacy.yml: connector files must use the .yaml extension",
         "connectors/nested/orders.yaml: connector files must be directly inside connectors/",
         "connectors/hotline.yaml: agent 'order-processor' needs voice_config for phone calls",
+        "connectors/hotline.yaml: agent 'audit-logger' needs voice_config for phone calls",
         "connectors/results.yaml (environment 'Production'): agent 'missing-agent' doesn't exist in agents/",
-        "connectors/results.yaml (environment 'Production'): outbound source 'unknown-source' isn't a connector "
-        "in connectors/",
+        "connectors/results.yaml (environment 'Production'): source 'unknown-source' of agent 'missing-agent' isn't a "
+        "connector in connectors/",
         "connectors/results.yaml (environment 'Production'): connector name 'hotline' is also used by "
         "connectors/hotline.yaml",
     ]
@@ -651,8 +815,9 @@ def test_loader_checks_hold_audio_is_an_audio_file_of_the_project(tmp_path, hold
         connection: twilio-main
         config:
           phone_number: "+4930123456"
-          hold_audio_path: {hold_audio}
-        agents: [phone-agent]
+        triggers:
+          - agent: phone-agent
+            hold_audio_path: {hold_audio}
         """,
     )
 
@@ -661,25 +826,13 @@ def test_loader_checks_hold_audio_is_an_audio_file_of_the_project(tmp_path, hold
     assert errors == ([f"connectors/hotline.yaml: hold_audio_path {error}"] if error else [])
 
 
-def test_loader_checks_outbound_sources_action_names_and_agent_types(tmp_path):
+def test_loader_checks_that_sources_have_triggers_for_the_same_agent(tmp_path):
     write_agents(tmp_path)
-    write_file(
-        tmp_path / "agents" / "pipeline.yaml",
-        """
-        version: "1.0"
-        name: pipeline
-        description: Runs the order processor
-        type: sequential
-        agents:
-          - order-processor
-        """,
-    )
     write_file(
         tmp_path / "connectors" / "orders.yaml",
         """
         type: webhook
-        mode: inbound
-        agents: [order-processor]
+        triggers: [order-processor]
         environments:
           Staging: {}
         """,
@@ -690,22 +843,70 @@ def test_loader_checks_outbound_sources_action_names_and_agent_types(tmp_path):
         type: cron
         config:
           schedule: "0 2 * * *"
-        agents: [audit-logger]
+        triggers: [audit-logger]
         """,
     )
     write_file(
         tmp_path / "connectors" / "results.yaml",
         """
         type: webhook
-        mode: outbound
         config:
           outbound_url: https://example.com/results
-        agents:
-          - name: order-processor
-            outbound: {usage: automatic, source: [orders, nightly]}
+        results:
+          - agent: order-processor
+            source: [orders, nightly]
         environments:
           Staging: {}
           Production: {}
+        """,
+    )
+    write_file(
+        tmp_path / "connectors" / "notify.yaml",
+        """
+        type: webhook
+        config:
+          outbound_url: https://example.com/notify
+        results:
+          - agent: audit-logger
+            source: [results]
+        environments:
+          Production: {}
+        """,
+    )
+    # A connector may send the results of the runs it started itself.
+    write_file(
+        tmp_path / "connectors" / "support.yaml",
+        """
+        type: telegram
+        connection: support-bot
+        triggers: [order-processor]
+        results:
+          - agent: order-processor
+            source: [support]
+        """,
+    )
+
+    _connectors, errors = load(tmp_path)
+
+    assert errors == [
+        "connectors/notify.yaml (environment 'Production'): source 'results' has no trigger for agent 'audit-logger'",
+        "connectors/results.yaml (environment 'Staging'): source 'nightly' has no trigger for agent 'order-processor'",
+        "connectors/results.yaml (environment 'Production'): source 'orders' isn't deployed to this environment",
+        "connectors/results.yaml (environment 'Production'): source 'nightly' has no trigger for agent 'order-processor'",
+    ]
+
+
+def test_loader_checks_action_names_and_agent_types_of_old_shape_files(tmp_path):
+    write_agents(tmp_path)
+    write_file(
+        tmp_path / "agents" / "pipeline.yaml",
+        """
+        version: "1.0"
+        name: pipeline
+        description: Runs the order processor
+        type: sequential
+        agents:
+          - order-processor
         """,
     )
     write_file(
@@ -732,8 +933,6 @@ def test_loader_checks_outbound_sources_action_names_and_agent_types(tmp_path):
         agents:
           - name: order-processor
             outbound: {usage: middleware, action_name: notify}
-          - name: audit-logger
-            outbound: {usage: automatic, source: [results]}
         environments:
           Production: {}
         """,
@@ -742,30 +941,19 @@ def test_loader_checks_outbound_sources_action_names_and_agent_types(tmp_path):
     _connectors, errors = load(tmp_path)
 
     assert errors == [
-        "connectors/notify-again.yaml (environment 'Production'): outbound source 'results' must be an inbound or "
-        "sync connector",
-        "connectors/notify-again.yaml (environment 'Production'): outbound source 'results' doesn't link agent "
-        "'audit-logger'",
+        "connectors/notify.yaml: agent 'pipeline' is a sequential agent; usage agent_tool needs an llm agent",
         "connectors/notify.yaml: action 'notify' of agent 'order-processor' is also used by "
         "connectors/notify-again.yaml",
-        "connectors/notify.yaml: agent 'pipeline' is a sequential agent; usage agent_tool needs an llm agent",
-        "connectors/results.yaml (environment 'Staging'): outbound source 'nightly' doesn't link agent "
-        "'order-processor'",
-        "connectors/results.yaml (environment 'Production'): outbound source 'orders' isn't deployed to this "
-        "environment",
-        "connectors/results.yaml (environment 'Production'): outbound source 'nightly' doesn't link agent "
-        "'order-processor'",
     ]
 
 
-def test_loader_reports_an_outbound_source_that_skips_environments_the_outbound_reaches(tmp_path):
+def test_loader_reports_a_source_that_skips_environments_the_results_reach(tmp_path):
     write_agents(tmp_path)
     write_file(
         tmp_path / "connectors" / "orders.yaml",
         """
         type: webhook
-        mode: inbound
-        agents: [order-processor]
+        triggers: [order-processor]
         environments:
           Staging: {}
         """,
@@ -774,31 +962,28 @@ def test_loader_reports_an_outbound_source_that_skips_environments_the_outbound_
         tmp_path / "connectors" / "results.yaml",
         """
         type: webhook
-        mode: outbound
         config:
           outbound_url: https://example.com/results
-        agents:
-          - name: order-processor
-            outbound: {usage: automatic, source: [orders]}
+        results:
+          - agent: order-processor
+            source: [orders]
         """,
     )
 
     _connectors, errors = load(tmp_path)
 
     assert errors == [
-        "connectors/results.yaml: outbound source 'orders' is only deployed to Staging; "
-        "list the same environments in this file",
+        "connectors/results.yaml: source 'orders' is only deployed to Staging; list the same environments in this file",
     ]
 
 
-def test_loader_reports_an_outbound_source_missing_from_dev_environments(tmp_path):
+def test_loader_reports_a_source_missing_from_dev_environments(tmp_path):
     write_agents(tmp_path)
     write_file(
         tmp_path / "connectors" / "orders.yaml",
         """
         type: webhook
-        mode: inbound
-        agents: [order-processor]
+        triggers: [order-processor]
         environments:
           Staging: {}
         """,
@@ -807,12 +992,11 @@ def test_loader_reports_an_outbound_source_missing_from_dev_environments(tmp_pat
         tmp_path / "connectors" / "results.yaml",
         """
         type: webhook
-        mode: outbound
         config:
           outbound_url: https://example.com/results
-        agents:
-          - name: order-processor
-            outbound: {usage: automatic, source: [orders]}
+        results:
+          - agent: order-processor
+            source: [orders]
         environments:
           Staging: {}
         dev: {}
@@ -821,7 +1005,7 @@ def test_loader_reports_an_outbound_source_missing_from_dev_environments(tmp_pat
 
     _connectors, errors = load(tmp_path)
 
-    assert errors == ["connectors/results.yaml (dev): outbound source 'orders' isn't deployed to this environment"]
+    assert errors == ["connectors/results.yaml (dev): source 'orders' isn't deployed to this environment"]
 
 
 def test_connector_names_may_repeat_across_separate_environments(tmp_path):
@@ -834,7 +1018,7 @@ def test_connector_names_may_repeat_across_separate_environments(tmp_path):
             name: Nightly orders
             config:
               schedule: "0 2 * * *"
-            agents: [order-processor]
+            triggers: [order-processor]
             environments:
               {environment}: {{}}
             """,
@@ -852,11 +1036,11 @@ def test_lint_lists_connectors_and_reports_errors(tmp_path, capsys):
         tmp_path / "connectors" / "order-events.yaml",
         """
         type: kafka
-        mode: inbound
         connection: orders-kafka
         config:
           topic: orders
-        agents: [order-processor, audit-logger]
+        triggers: [order-processor, audit-logger]
+        results: [audit-logger]
         environments:
           Staging: {}
           Production: {}
@@ -866,7 +1050,11 @@ def test_lint_lists_connectors_and_reports_errors(tmp_path, capsys):
     assert cli._run_lint(project_root=str(tmp_path)) is True
     output = capsys.readouterr().out
     assert "1 connector(s) loaded" in output
-    assert "order-events: kafka (inbound) → audit-logger, order-processor [Staging, Production]" in output
+    assert "3 agent(s) loaded" in output
+    assert (
+        "order-events: kafka → triggers: audit-logger, order-processor; results: audit-logger [Staging, Production]"
+        in output
+    )
 
     assert cli._run_lint(quiet=True, project_root=str(tmp_path)) is True
     assert (
@@ -874,26 +1062,36 @@ def test_lint_lists_connectors_and_reports_errors(tmp_path, capsys):
         in capsys.readouterr().out
     )
 
-    write_file(tmp_path / "connectors" / "nightly.yaml", "type: cron\nconfig: {schedule: '0 2 * * *'}\nagents: [missing-agent]")
+    write_file(tmp_path / "connectors" / "nightly.yaml", "type: cron\nconfig: {schedule: '0 2 * * *'}\ntriggers: [missing-agent]")
 
     assert cli._run_lint(quiet=True, project_root=str(tmp_path)) is False
     assert "connectors/nightly.yaml: agent 'missing-agent' doesn't exist in agents/" in capsys.readouterr().err
 
 
-def test_lint_warns_about_a_connector_level_bridge_that_belongs_to_the_connection(tmp_path, capsys):
+def test_lint_warns_about_deprecated_connector_settings(tmp_path, capsys):
     write_agents(tmp_path)
     write_file(
         tmp_path / "connectors" / "order-events.yaml",
         """
         type: kafka
-        mode: inbound
         connection: orders-kafka
         bridge: vpc
         config:
           topic: orders
-        agents: [order-processor]
+        triggers: [order-processor]
+        """,
+    )
+    write_file(
+        tmp_path / "connectors" / "nightly.yaml",
+        """
+        type: cron
+        config:
+          schedule: "0 2 * * *"
+        agents: [audit-logger]
         """,
     )
 
     assert cli._run_lint(quiet=True, project_root=str(tmp_path)) is True
-    assert "connectors/order-events.yaml: bridge is deprecated for kafka connectors" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "connectors/order-events.yaml: bridge is deprecated for kafka connectors" in output
+    assert "connectors/nightly.yaml: mode and agents are deprecated" in output

@@ -484,13 +484,32 @@ def test_rules_are_checked_against_the_lookups_of_each_environment():
         )
 
 
-def test_apps_only_is_limited_to_sync_http_and_websocket_connectors():
-    data = {"key": "events", "type": "kafka", "mode": "inbound", "connection": "kafka", "config": {"topic": "t"},
-            "agents": ["assistant"], "apps_only": True}
-    with pytest.raises(ValidationError, match="apps_only applies to sync http and websocket connectors only"):
-        ConnectorFile.model_validate(data)
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"type": "kafka", "connection": "kafka", "config": {"topic": "t"}, "triggers": ["assistant"]},
+        {"type": "webhook", "triggers": ["assistant"]},
+        {"type": "webhook", "config": {"sync": True}, "triggers": ["assistant"], "environments": {"Staging": {"config": {"sync": False}}}},
+    ],
+    ids=["kafka", "http-without-sync", "http-without-sync-in-one-environment"],
+)
+def test_apps_only_is_limited_to_sync_http_and_websocket_connectors(data):
+    with pytest.raises(ValidationError, match="apps_only needs a websocket connector or an http connector with config.sync true"):
+        ConnectorFile.model_validate({"key": "chat", **data, "apps_only": True})
 
-    connector = ConnectorFile.model_validate({"key": "chat", "type": "webhook", "mode": "sync", "agents": ["assistant"], "apps_only": True})
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"type": "webhook", "config": {"sync": True}, "triggers": ["assistant"]},
+        {"type": "websocket", "triggers": ["assistant"]},
+        {"type": "webhook", "mode": "sync", "agents": ["assistant"]},
+    ],
+    ids=["sync-http", "websocket", "old-sync-mode"],
+)
+def test_apps_only_sync_http_and_websocket_connectors(data):
+    connector = ConnectorFile.model_validate({"key": "chat", **data, "apps_only": True})
+
     assert connector.for_environment("Production")["apps_only"] is True
 
 
@@ -498,6 +517,7 @@ def test_loader_reads_apps_and_checks_connectors(tmp_path):
     write_agent(tmp_path)
     write_connector(tmp_path)
     write_connector(tmp_path, key="open-chat", apps_only=False)
+    write_file(tmp_path / "connectors" / "hooks.yaml", "type: webhook\ntriggers: [assistant]")
     write_app_source(tmp_path)
     write_file(
         tmp_path / "apps" / "portal.yaml",
@@ -510,6 +530,7 @@ def test_loader_reads_apps_and_checks_connectors(tmp_path):
         connectors:
           - support-chat
           - open-chat
+          - hooks
           - missing
         """,
     )
@@ -519,6 +540,7 @@ def test_loader_reads_apps_and_checks_connectors(tmp_path):
     assert list(apps) == ["portal"]
     assert errors == [
         "apps/portal.yaml: connector 'open-chat' needs apps_only: true in connectors/open-chat.yaml",
+        "apps/portal.yaml: connector 'hooks' must be a websocket connector or an http connector with config.sync true",
         "apps/portal.yaml: connector 'missing' isn't in connectors/",
     ]
 

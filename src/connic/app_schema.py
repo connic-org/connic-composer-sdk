@@ -73,7 +73,7 @@ APP_KEY_PATTERN = CONNECTOR_KEY_PATTERN
 NODE_VERSIONS = ("22", "24")
 LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock")
 # Connector types an app can call through its /_connic/c/<key> path.
-APP_CONNECTOR_TYPES = {"http": "sync", "websocket": "sync"}
+APP_CONNECTOR_TYPES = frozenset({"http", "websocket"})
 
 # App sources are uploaded without their dependencies and build output.
 APP_TEXT_EXTENSIONS = frozenset({

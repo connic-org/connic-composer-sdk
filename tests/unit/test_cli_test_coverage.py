@@ -154,6 +154,21 @@ def test_partial_coverage_reports_only_missing_tools(tmp_path):
     assert agent["uncovered_tools"] == ["calculator.subtract"]
 
 
+def test_connector_tools_are_covered_by_ref_or_model_name(tmp_path):
+    _write(tmp_path / "connectors" / "ops-slack.yaml", "type: slack\nconnection: ops\n")
+    _write_llm_agent(
+        tmp_path,
+        "ops-agent",
+        tools=["connector:ops-slack.list_channels", "connector:ops-slack.post_message", "connector:ops-slack.get_thread"],
+    )
+    _write_test_file(tmp_path, "ops-agent", [["connector:ops-slack.list_channels", "ops-slack__post_message"]])
+
+    [agent] = cli._compute_local_coverage(tmp_path)["agents"]
+
+    assert agent["tools_covered"] == 2
+    assert agent["uncovered_tools"] == ["connector:ops-slack.get_thread"]
+
+
 def test_coverage_combines_split_suites_targeting_the_same_agent(tmp_path):
     _write_calculator_tool(tmp_path)
     _write_llm_agent(tmp_path, "math-agent", tools=["calculator.add", "calculator.subtract"])

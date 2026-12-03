@@ -35,6 +35,7 @@ dependencies = [
     "packaging>=23.0",
     "websockets>=12.0",  # For log streaming in test mode
     "simpleeval>=1.0.0",  # For evaluating conditional tool expressions
+    "ruamel.yaml>=0.18",  # Keeps comments when lint --fix rewrites YAML files
 ]
 
 [project.urls]

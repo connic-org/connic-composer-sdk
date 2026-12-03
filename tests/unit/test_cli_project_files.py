@@ -1882,6 +1882,38 @@ def test_lint_command_prints_credential_for_deprecated_mcp_oauth(tmp_path, monke
     assert lines[start:start + 3] == ["credential:", "name: sisense", "user: context.user_id"]
 
 
+def test_lint_command_prints_the_new_shape_for_an_old_connector_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "print_update_hint", lambda: None)
+    _write_minimal_support_agent(tmp_path)
+    (tmp_path / "connectors").mkdir()
+    (tmp_path / "connectors" / "support.yaml").write_text("type: webhook\nmode: sync\nagents:\n  - support\n")
+
+    result = CliRunner().invoke(cli.main, ["lint"])
+
+    assert result.exit_code == 0, result.output
+    lines = [line.strip() for line in result.output.splitlines()]
+    start = lines.index("triggers:")
+    assert lines[start - 2:start + 2] == ["config:", "sync: true", "triggers:", "- support"]
+
+
+def test_lint_command_lists_connector_tool_refs_it_cannot_check(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "print_update_hint", lambda: None)
+    _write_minimal_support_agent(tmp_path)
+    agent_path = tmp_path / "agents" / "support.yaml"
+    agent_path.write_text(agent_path.read_text() + "tools:\n  - connector:helpdesk.get_issue\n")
+
+    result = CliRunner().invoke(cli.main, ["lint"])
+
+    assert result.exit_code == 0, result.output
+    assert "Tools: connector:helpdesk.get_issue" in result.output
+    assert "1 connector tool ref(s) not checked locally:" in result.output
+    assert (
+        "- connector:helpdesk.get_issue: connector 'helpdesk' isn't in connectors/; the deploy checks it"
+    ) in result.output
+
+
 def test_lint_command_reports_unknown_sequential_agent_reference(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "print_update_hint", lambda: None)
@@ -2081,6 +2113,9 @@ def test_tools_command_lists_nested_tool_modules(tmp_path, monkeypatch):
         '    """Look up the current payment status for an invoice."""\n'
         '    return {"invoice_id": invoice_id, "status": "paid"}\n'
     )
+    (tmp_path / "connectors").mkdir()
+    (tmp_path / "connectors" / "billing-alerts.yaml").write_text("type: cron\nconfig:\n  schedule: '0 9 * * *'\n")
+    (tmp_path / "connectors" / "support-bot.yaml").write_text("type: telegram\nconnection: support-bot\n")
 
     result = CliRunner().invoke(cli.main, ["tools"])
 
@@ -2089,6 +2124,10 @@ def test_tools_command_lists_nested_tool_modules(tmp_path, monkeypatch):
     assert "billing/invoices.py:" in result.output
     assert "- lookup_invoice" in result.output
     assert "Use the exact module path under tools/" in result.output
+    connector_line = next(line for line in result.output.splitlines() if "connectors/support-bot.yaml (telegram): " in line)
+    assert "delete_message, get_chat, get_chat_administrators" in connector_line
+    assert "billing-alerts" not in result.output
+    assert "Reference them as connector:<key>.<tool>" in result.output
 
 
 def test_tools_command_prints_truncated_tool_descriptions(tmp_path, monkeypatch):

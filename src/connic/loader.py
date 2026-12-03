@@ -9,14 +9,15 @@ import sys
 import types
 from pathlib import Path, PurePosixPath
 from threading import RLock
-from typing import Any, Dict, List, Literal, Optional, Union, get_args, get_origin, get_type_hints
+from typing import Any, Dict, List, Literal, Optional, Set, Union, get_args, get_origin, get_type_hints
 
 import yaml
 from pydantic import TypeAdapter
 from pydantic.errors import PydanticUndefinedAnnotation, PydanticUserError
 
 from .app_schema import APP_CONNECTOR_TYPES, LOCKFILES, AppFile
-from .connector_schema import CALL_TYPES, DEV, ConnectorFile
+from .connector_fields import TOOL_OPERATIONS
+from .connector_schema import CALL_TYPES, CONNECTOR_KEY_PATTERN, DEV, SECTIONS, ConnectorFile, waits_for_result
 from .core import (
     Agent,
     AgentConfig,
@@ -95,6 +96,9 @@ MAX_TOOLS_PER_AGENT = 200
 MAX_ACCESS_ENTRIES = 100
 _COLLECTION_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,49}$")
 _RESERVED_COLLECTION_NAMES = frozenset({"id", "data", "created_at", "updated_at"})
+_CONNECTOR_TOOL_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# The model sees a connector tool as <key>__<tool>
+MAX_CONNECTOR_TOOL_NAME_LENGTH = 64
 
 _TOOL_IMPORT_LOCK = RLock()
 _ACTIVE_TOOL_PROJECT_PATH: Optional[str] = None
@@ -226,7 +230,15 @@ class ProjectLoader:
     Loads a connic project from disk, discovering agents, tools, and middlewares.
     """
     
-    def __init__(self, project_root: str = ".", api_spec_tools: Optional[Dict[str, Dict[str, Any]]] = None, validation_only: bool = False):
+    def __init__(
+        self,
+        project_root: str = ".",
+        api_spec_tools: Optional[Dict[str, Dict[str, Any]]] = None,
+        validation_only: bool = False,
+        connector_types: Optional[Dict[str, str]] = None,
+        environment: Optional[str] = None,
+        dev: bool = False,
+    ):
         self.project_root = Path(project_root).resolve()
         self.agents_dir = self.project_root / "agents"
         self.tools_dir = self.project_root / "tools"
@@ -259,8 +271,18 @@ class ProjectLoader:
         self._load_errors: List[str] = []
         # Warnings for api: refs that can't be validated locally (no registry)
         self._api_spec_warnings: List[str] = []
+        # Warnings for connector: refs to keys outside connectors/ (no connector_types given)
+        self._connector_tool_warnings: List[str] = []
 
         self._api_spec_tools: Dict[str, Dict[str, Any]] = api_spec_tools or {}
+        # Types of the environment's connectors by key; None checks connector: refs against connectors/ only
+        self._connector_types = connector_types
+        # The environment connector: refs resolve for (dev: a connic dev environment); None takes every file in connectors/
+        self._environment = environment
+        self._dev = dev
+        self._connector_file_types: Optional[Dict[str, str]] = None
+        # Keys of files in connectors/ that aren't deployed to the environment
+        self._connector_files_elsewhere: Set[str] = set()
 
     def _discover_agent_files(self) -> List[Path]:
         """Discover agent YAML files recursively under agents/."""
@@ -434,32 +456,27 @@ class ProjectLoader:
             return f"'{path.strip()}' doesn't exist in the project"
         return None
 
-    def load_connectors(self, agents: List[Agent]) -> Dict[str, ConnectorFile]:
-        """
-        Load the connectors declared in connectors/*.yaml, keyed by file name.
-
-        A project without a connectors/ directory declares no connectors.
-        Links are checked against ``agents``.
-        """
+    def _read_connector_files(self) -> tuple[Dict[str, ConnectorFile], List[str]]:
+        """Parse connectors/*.yaml, keyed by file name, with an error for each file that doesn't load."""
         if self.connectors_dir.is_symlink():
-            self._load_errors.append(f"Symbolic links are not allowed: {self.connectors_dir}")
-            return {}
+            return {}, [f"Symbolic links are not allowed: {self.connectors_dir}"]
         if not self.connectors_dir.is_dir():
-            return {}
+            return {}, []
 
         connectors: Dict[str, ConnectorFile] = {}
+        errors: List[str] = []
         for path in sorted(self.connectors_dir.rglob("*")):
             relative_parts = path.relative_to(self.connectors_dir).parts
             if any(part.startswith(".") for part in relative_parts) or not path.is_file():
                 continue
             relative = path.relative_to(self.project_root).as_posix()
             if path.suffix == ".yml":
-                self._load_errors.append(f"{relative}: connector files must use the .yaml extension")
+                errors.append(f"{relative}: connector files must use the .yaml extension")
                 continue
             if path.suffix != ".yaml":
                 continue
             if len(relative_parts) > 1:
-                self._load_errors.append(f"{relative}: connector files must be directly inside connectors/")
+                errors.append(f"{relative}: connector files must be directly inside connectors/")
                 continue
             try:
                 with open(contained_source(path, self.connectors_dir), "r") as f:
@@ -470,7 +487,18 @@ class ProjectLoader:
                     raise ValueError("'key' comes from the file name and can't be set in the file")
                 connectors[path.stem] = ConnectorFile.model_validate({**data, "key": path.stem})
             except Exception as e:
-                self._load_errors.append(f"Failed to load connector: {relative}: {e}")
+                errors.append(f"Failed to load connector: {relative}: {e}")
+        return connectors, errors
+
+    def load_connectors(self, agents: List[Agent]) -> Dict[str, ConnectorFile]:
+        """
+        Load the connectors declared in connectors/*.yaml, keyed by file name.
+
+        A project without a connectors/ directory declares no connectors.
+        Triggers, results and calls are checked against ``agents``.
+        """
+        connectors, errors = self._read_connector_files()
+        self._load_errors.extend(errors)
 
         agents_by_name = {agent.config.name: agent for agent in agents}
         names: List[tuple[Optional[str], str, str]] = []
@@ -479,36 +507,33 @@ class ProjectLoader:
             location = f"connectors/{key}.yaml"
             for environment, spec in connector.specs():
                 where = " (dev)" if environment == DEV else f" (environment '{environment}')" if environment else ""
-                hold_audio = spec["config"].get("hold_audio_path") if connector.type in CALL_TYPES else None
-                if isinstance(hold_audio, str) and hold_audio.strip() and "${" not in hold_audio:
-                    error = self._project_audio_error(hold_audio)
-                    if error:
-                        self._load_errors.append(f"{location}{where}: hold_audio_path {error}")
-                for link in spec["agents"]:
-                    agent = agents_by_name.get(link.name)
+                for trigger in spec["triggers"] if connector.type in CALL_TYPES else []:
+                    hold_audio = trigger["settings"].get("hold_audio_path")
+                    if isinstance(hold_audio, str) and hold_audio.strip() and "${" not in hold_audio:
+                        error = self._project_audio_error(hold_audio)
+                        if error:
+                            self._load_errors.append(f"{location}{where}: hold_audio_path {error}")
+                tool_agents = {action["agent"] for action in spec["actions"] if action["outbound"]["usage"] == "agent_tool"}
+                for name in dict.fromkeys(entry["agent"] for section in (*SECTIONS, "actions") for entry in spec[section]):
+                    agent = agents_by_name.get(name)
                     if agent is None:
-                        self._load_errors.append(f"{location}{where}: agent '{link.name}' doesn't exist in agents/")
+                        self._load_errors.append(f"{location}{where}: agent '{name}' doesn't exist in agents/")
                     elif connector.type in CALL_TYPES and agent.config.voice_config is None:
+                        self._load_errors.append(f"{location}{where}: agent '{name}' needs voice_config for phone calls")
+                    elif name in tool_agents and agent.config.type != AgentType.LLM:
                         self._load_errors.append(
-                            f"{location}{where}: agent '{link.name}' needs voice_config for phone calls"
-                        )
-                    elif link.outbound and link.outbound.usage == "agent_tool" and agent.config.type != AgentType.LLM:
-                        self._load_errors.append(
-                            f"{location}{where}: agent '{link.name}' is a {agent.config.type.value} agent; "
+                            f"{location}{where}: agent '{name}' is a {agent.config.type.value} agent; "
                             "usage agent_tool needs an llm agent"
                         )
-                    source = link.outbound.source if link.outbound else None
-                    for source_key in source or []:
+                for result in spec["results"]:
+                    for source_key in result["source"] or []:
                         source_connector = connectors.get(source_key)
                         if source_connector is None:
                             self._load_errors.append(
-                                f"{location}{where}: outbound source '{source_key}' isn't a connector in connectors/"
+                                f"{location}{where}: source '{source_key}' of agent '{result['agent']}' isn't a "
+                                "connector in connectors/"
                             )
                             continue
-                        if source_connector.mode not in ("inbound", "sync"):
-                            self._load_errors.append(
-                                f"{location}{where}: outbound source '{source_key}' must be an inbound or sync connector"
-                            )
                         source_specs = (
                             [source_connector.for_environment(environment, dev=environment == DEV)]
                             if environment
@@ -516,30 +541,33 @@ class ProjectLoader:
                         )
                         if environment is None and source_connector.environments is not None:
                             self._load_errors.append(
-                                f"{location}: outbound source '{source_key}' is only deployed to "
+                                f"{location}: source '{source_key}' is only deployed to "
                                 f"{', '.join(source_connector.environments)}; list the same environments in this file"
                             )
                         if source_specs == [None]:
                             self._load_errors.append(
-                                f"{location}{where}: outbound source '{source_key}' isn't deployed to this environment"
+                                f"{location}{where}: source '{source_key}' isn't deployed to this environment"
                             )
-                        elif any(link.name not in {item.name for item in source_spec["agents"]} for source_spec in source_specs):
+                        elif any(
+                            result["agent"] not in {trigger["agent"] for trigger in source_spec["triggers"]}
+                            for source_spec in source_specs
+                        ):
                             self._load_errors.append(
-                                f"{location}{where}: outbound source '{source_key}' doesn't link agent '{link.name}'"
+                                f"{location}{where}: source '{source_key}' has no trigger for agent '{result['agent']}'"
                             )
-                    action_name = link.outbound.action_name if link.outbound else None
-                    if action_name:
-                        for other_environment, other_agent, other_action, other_key in actions:
-                            if (
-                                other_key != key
-                                and (other_agent, other_action) == (link.name, action_name)
-                                and (environment is None or other_environment is None or environment == other_environment)
-                            ):
-                                self._load_errors.append(
-                                    f"{location}{where}: action '{action_name}' of agent '{link.name}' is also used by "
-                                    f"connectors/{other_key}.yaml"
-                                )
-                        actions.append((environment, link.name, action_name, key))
+                for action in spec["actions"]:
+                    action_name = action["outbound"]["action_name"]
+                    for other_environment, other_agent, other_action, other_key in actions:
+                        if (
+                            other_key != key
+                            and (other_agent, other_action) == (action["agent"], action_name)
+                            and (environment is None or other_environment is None or environment == other_environment)
+                        ):
+                            self._load_errors.append(
+                                f"{location}{where}: action '{action_name}' of agent '{action['agent']}' is also used by "
+                                f"connectors/{other_key}.yaml"
+                            )
+                    actions.append((environment, action["agent"], action_name, key))
                 for other_environment, other_name, other_key in names:
                     if (
                         other_key != key
@@ -631,9 +659,19 @@ class ProjectLoader:
                     if connector is None:
                         self._load_errors.append(f"{location}{where}: connector '{connector_key}' isn't in connectors/")
                         continue
-                    if APP_CONNECTOR_TYPES.get(connector.type) != connector.mode:
+                    connector_specs = (
+                        [connector.for_environment(environment, dev=environment == DEV)]
+                        if environment
+                        else [connector_spec for _, connector_spec in connector.specs()]
+                    )
+                    if connector.type not in APP_CONNECTOR_TYPES or not all(
+                        waits_for_result(connector.type, connector_spec["config"])
+                        for connector_spec in connector_specs
+                        if connector_spec is not None
+                    ):
                         self._load_errors.append(
-                            f"{location}{where}: connector '{connector_key}' must be a sync http or websocket connector"
+                            f"{location}{where}: connector '{connector_key}' must be a websocket connector or an http "
+                            "connector with config.sync true"
                         )
                     elif not connector.apps_only:
                         self._load_errors.append(
@@ -981,6 +1019,11 @@ class ProjectLoader:
                         f"Tool agent '{config.name}': tool_name must reference a custom tool under tools/. "
                         f"API spec tool '{config.tool_name}' is not allowed as a tool agent body."
                     )
+                elif config.tool_name.startswith("connector:"):
+                    self._load_errors.append(
+                        f"Tool agent '{config.name}': tool_name must reference a custom tool under tools/. "
+                        f"Connector tool '{config.tool_name}' is not allowed as a tool agent body."
+                    )
                 elif "*" in config.tool_name:
                     self._load_errors.append(
                         f"Tool agent '{config.name}': tool_name must reference one custom tool under tools/. "
@@ -1056,6 +1099,9 @@ class ProjectLoader:
         if tool_ref.startswith("api:"):
             return self._resolve_api_spec_tools(tool_ref[4:])
 
+        if tool_ref.startswith("connector:"):
+            return self._resolve_connector_tools(tool_ref[len("connector:"):])
+
         if "*" in tool_ref:
             return self._resolve_wildcard(tool_ref)
 
@@ -1067,6 +1113,7 @@ class ProjectLoader:
                 "Use 'module.function' or 'directory.module.function' format "
                 "(e.g., 'calculator.add' or 'billing.calculator.add'), "
                 "'api:spec_name.tool_name' for API spec tools, "
+                "'connector:key.tool' for connector tools, "
                 f"or a predefined tool name ({', '.join(sorted(PREDEFINED_TOOL_NAMES))})."
             )
 
@@ -1207,7 +1254,72 @@ class ProjectLoader:
             is_predefined=True,
             ref=f"api:{spec_name}.{tool_name}",
         )
-    
+
+    def _resolve_connector_tools(self, stripped_ref: str) -> List[Tool]:
+        """Resolve a connector: tool reference (exact or wildcard) against the operations of the connector's type."""
+        key, _, tool_name = stripped_ref.partition(".")
+        if not CONNECTOR_KEY_PATTERN.fullmatch(key) or not _CONNECTOR_TOOL_RE.fullmatch(tool_name.replace("*", "x")):
+            raise ValueError(
+                f"Invalid connector tool reference 'connector:{stripped_ref}'. "
+                "Use 'connector:key.tool' (e.g., 'connector:support-bot.get_chat') "
+                "or a wildcard such as 'connector:support-bot.get_*'"
+            )
+
+        if self._connector_file_types is None:
+            connectors, _ = self._read_connector_files()
+            self._connector_file_types = {
+                name: connector.type
+                for name, connector in connectors.items()
+                if self._environment is None or connector.for_environment(self._environment, dev=self._dev) is not None
+            }
+            self._connector_files_elsewhere = set(connectors) - set(self._connector_file_types)
+        connector_type = self._connector_file_types.get(key) or (self._connector_types or {}).get(key)
+
+        if connector_type is None:
+            if key in self._connector_files_elsewhere:
+                raise ValueError(f"Connector '{key}' in connectors/{key}.yaml isn't deployed to this environment")
+            if (self.connectors_dir / f"{key}.yaml").is_file():
+                # The file doesn't load; load_connectors reports why
+                return [self._make_connector_tool(key, tool_name)]
+            if self._connector_types is not None:
+                raise ValueError(f"Connector '{key}' not found in connectors/ or the environment")
+            self._connector_tool_warnings.append(
+                f"connector:{stripped_ref}: connector '{key}' isn't in connectors/; the deploy checks it"
+            )
+            return [self._make_connector_tool(key, tool_name)]
+
+        operations = TOOL_OPERATIONS.get(connector_type, frozenset())
+        if "*" in tool_name:
+            matched = sorted(operation for operation in operations if fnmatch.fnmatch(operation, tool_name))
+            if not matched:
+                raise ValueError(f"Wildcard 'connector:{stripped_ref}' matched no tools of {connector_type} connector '{key}'")
+            return [self._make_connector_tool(key, operation) for operation in matched]
+
+        if tool_name not in operations:
+            raise ValueError(
+                f"Tool '{tool_name}' not found in {connector_type} connector '{key}'. "
+                f"Available: {', '.join(sorted(operations)) or 'none'}"
+            )
+        return [self._make_connector_tool(key, tool_name)]
+
+    def _make_connector_tool(self, key: str, tool_name: str) -> Tool:
+        """A connector tool the runner injects; a wildcard stays one deferred tool until the deploy expands it."""
+        name = f"{key}__{tool_name}"
+        if "*" not in tool_name and len(name) > MAX_CONNECTOR_TOOL_NAME_LENGTH:
+            raise ValueError(
+                f"The model sees this tool as '{name}', {len(name)} characters "
+                f"(max: {MAX_CONNECTOR_TOOL_NAME_LENGTH}). Use a shorter connector key"
+            )
+        return Tool(
+            name=name,
+            description="",
+            func=None,
+            is_async=True,
+            parameters={},
+            is_predefined=True,
+            ref=f"connector:{key}.{tool_name}",
+        )
+
     def _validate_condition(self, condition: str, tool_ref: str) -> None:
         """Validate that a condition expression is syntactically valid Python."""
         try:
