@@ -303,7 +303,7 @@ Related docs:
 | `connic update [--check|--sdk|--skill|--enable-reminders]` | Check for or install available SDK and skill updates, or enable reminders |
 | `connic login`                        | Save project credentials in `.connic`                           |
 | `connic lint`                         | Validate agents, tools, middleware, and schemas locally         |
-| `connic tools`                        | List custom Python tools and signatures                          |
+| `connic tools`                        | List custom Python tools and tools for connectors in `connectors/` |
 | `connic dev`                          | Choose a reusable named cloud dev environment or a quick test   |
 | `connic dev [name]`                   | Start or reconnect to a named dev environment directly          |
 | `connic deploy --list`                | List available deployment environments by name                 |
