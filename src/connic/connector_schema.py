@@ -123,7 +123,7 @@ _MODE_WHEN_OMITTED = {"twilio": "sync", "telnyx": "sync", "sip": "sync"}
 CONNECTION_TYPES = frozenset({
     "kafka", "sqs", "s3", "postgres", "email", "twilio", "twilio_messaging", "telnyx", "telnyx_messaging", "slack", "github",
     "outlook", "rabbitmq", "mqtt", "azure_service_bus", "jira", "linear", "shopify", "pipedrive", "teams", "gmail", "google_sheets",
-    "google_pubsub", "gitlab", "whatsapp", "notion", "stripe", "telegram",
+    "google_pubsub", "gitlab", "whatsapp", "notion", "stripe", "telegram", "connic",
 })
 # Types whose Bridge belongs to their Connection; a connector-level bridge is deprecated until April 30, 2027.
 CONNECTION_BRIDGE_TYPES = frozenset({"kafka", "sqs", "s3", "postgres", "email", "rabbitmq", "mqtt"})
@@ -194,6 +194,23 @@ def _normalize_entries(value: Any, key: str) -> Any:
     if isinstance(value, list):
         return [{key: item} if isinstance(item, str) else item for item in value]
     return value
+
+
+def _sections(spec: Dict[str, Any]) -> Dict[str, List[Any]]:
+    """The triggers, results and calls of a spec as a file of the current shape writes them."""
+    sections = {}
+    for section in SECTIONS:
+        entries = []
+        for entry in spec[section]:
+            extra = {**entry["settings"]}
+            if entry.get("files_required"):
+                extra["files_required"] = True
+            if entry.get("source") is not None:
+                extra["source"] = entry["source"]
+            entries.append({"agent": entry["agent"], **extra} if extra else entry["agent"])
+        if entries:
+            sections[section] = entries
+    return sections
 
 
 def _check_telegram_ids(settings: Dict[str, Any]) -> None:
@@ -474,6 +491,9 @@ class ConnectorFile(BaseModel):
             if key.startswith("_"):
                 raise ValueError(f"config.{key} is reserved for connic")
         sections = {section for section in SECTIONS if spec[section]} | ({"results"} if sends else set())
+        # Old-shape outbound GitLab files had no project.
+        if self.type == "gitlab" and self.mode != "outbound" and "project" not in spec["config"]:
+            raise ValueError("config.project is required")
         config = check_config(self.type, spec["config"], sections=sections)
         check_destination(self.type, config, bridge=spec["bridge"])
         if self.type == "s3" and config.get("include_content") is True:
@@ -596,22 +616,25 @@ class ConnectorFile(BaseModel):
         return warnings
 
     def _shape_deprecation(self) -> str:
-        spec = self.specs()[0][1]
+        specs = self.specs()
+        variants = [(environment, _sections(spec)) for environment, spec in specs]
         shape: Dict[str, Any] = {}
-        if "sync" in spec["config"]:
-            shape["config"] = {"sync": spec["config"]["sync"]}
-        for section in SECTIONS:
-            entries = []
-            for entry in spec[section]:
-                extra = {**entry["settings"]}
-                if entry.get("files_required"):
-                    extra["files_required"] = True
-                if entry.get("source") is not None:
-                    extra["source"] = entry["source"]
-                entries.append({"agent": entry["agent"], **extra} if extra else entry["agent"])
-            if entries:
-                shape[section] = entries
-        moved = sorted({name for section in SECTIONS for entry in spec[section] for name in entry["settings"]})
+        if "sync" in specs[0][1]["config"]:
+            shape["config"] = {"sync": specs[0][1]["config"]["sync"]}
+        if all(sections == variants[0][1] for _, sections in variants):
+            shape.update(variants[0][1])
+        else:
+            # Agents that differ by environment go in each environment's override.
+            for environment, sections in variants:
+                if environment is None:
+                    shape.update(sections)
+                elif environment == DEV:
+                    shape["dev"] = sections
+                else:
+                    shape.setdefault("environments", {})[environment] = sections
+        moved = sorted({
+            name for _, spec in specs for section in SECTIONS for entry in spec[section] for name in entry["settings"]
+        })
         lines = [
             f"mode and agents are deprecated; the deploy converts them until {DEPRECATION_SUNSET}. "
             "Replace them with:",
@@ -619,7 +642,7 @@ class ConnectorFile(BaseModel):
         ]
         if moved:
             lines.append(f"and remove {', '.join(moved)} from config.")
-        if spec["actions"]:
+        if any(spec["actions"] for _, spec in specs):
             lines.append(
                 "usage agent_tool and middleware have no new shape: list the connector's tools in the agent's tools "
                 f"as connector:{self.key}.<tool>, or call connector(\"{self.key}\") from middleware."

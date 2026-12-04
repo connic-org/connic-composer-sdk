@@ -205,7 +205,8 @@ CONFIG_FIELDS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "data_source": {"type": "text"},
     },
     "gitlab": {
-        "project": {"type": "text", "required": True},
+        # Old-shape outbound files had no project; ConnectorFile requires it in files of the current shape.
+        "project": {"type": "text", "required_for": ["triggers"]},
         "events": {"type": "textarea", "required": True, "default": "issues.open\nnotes.create", "level": "trigger"},
     },
     "shopify": {
@@ -244,6 +245,21 @@ CONFIG_FIELDS: Dict[str, Dict[str, Dict[str, Any]]] = {
     "whatsapp": {
         "phone_number_id": {"type": "text", "required": True},
         "to": {"type": "text", "level": "result"},
+    },
+    "connic": {
+        "events": {
+            "type": "textarea", "required": True, "default": "run_finished",
+            "options": [
+                "run_finished", "build_failed", "deployment_succeeded", "agent_runs_failing", "judge_score_low",
+                "budget_alert_triggered", "budget_limit_triggered", "cost_anomaly_detected", "credit_exhausted",
+                "managed_model_sunset", "managed_model_redirected",
+            ],
+            "level": "trigger",
+        },
+        "statuses": {
+            "type": "textarea", "default": "failed", "options": ["completed", "failed", "cancelled"], "level": "trigger",
+        },
+        "watched_agents": {"type": "textarea", "level": "trigger"},
     },
 }
 
@@ -290,6 +306,7 @@ CONNECTOR_SECTIONS: Dict[str, tuple[str, ...]] = {
     "google_sheets": _TRIGGERS_AND_RESULTS,
     "google_pubsub": _TRIGGERS_AND_RESULTS,
     "whatsapp": _TRIGGERS_AND_RESULTS,
+    "connic": _TRIGGERS,
 }
 
 # Types with an endpoint, which can serve it on a custom domain.
@@ -353,6 +370,8 @@ CONNECTION_FIELDS: Dict[str, frozenset[str]] = {
     "google_pubsub": frozenset({"service_account_key"}),
     "whatsapp": frozenset({"app_id", "app_secret", "access_token", "waba_id", "verify_token"}),
     "telegram": frozenset({"bot_token"}),
+    # connic Connections are set up in the dashboard, which stores the permissions they grant.
+    "connic": frozenset({"permissions"}),
 }
 
 # Settings that moved to the Connection. Until April 30, 2027 a file may keep them when they match the
@@ -373,6 +392,39 @@ FILE_TYPES = frozenset({
 # Operations of each type's tools, as connic's tool catalogs define them.
 TOOL_OPERATIONS: Dict[str, frozenset[str]] = {
     "azure_service_bus": frozenset({"send_message", "peek_messages", "cancel_scheduled_message"}),
+    "connic": frozenset({
+        "activate_deployment", "add_database_search_field", "approve_tool_call", "bulk_cancel_runs",
+        "bulk_delete_sessions", "bulk_rerun_runs", "cancel_deployment", "cancel_run",
+        "count_database_documents", "create_ab_test", "create_app_embed_link", "create_connector",
+        "create_deployment", "create_file_download_link", "create_file_upload", "create_judge",
+        "create_passkey", "create_retrieval_source", "create_user_credential_connect_link", "delete_ab_test",
+        "delete_app_instance", "delete_connector", "delete_database_collection", "delete_database_documents",
+        "delete_environment", "delete_file", "delete_judge", "delete_passkey", "delete_retrieval_entry",
+        "delete_retrieval_namespace", "delete_retrieval_source", "delete_session", "deploy_anyway",
+        "find_database_documents", "get_ab_test", "get_ab_test_comparison", "get_agent", "get_aggregate_stats",
+        "get_app", "get_app_stats", "get_approval", "get_approval_config", "get_budget_agent_ranking",
+        "get_budget_daily_cost", "get_budget_summary", "get_connector", "get_connector_run",
+        "get_connector_stats", "get_database_collection_schema", "get_database_stats", "get_deployment",
+        "get_environment", "get_environment_health", "get_environment_queued_count", "get_file",
+        "get_file_stats", "get_judge", "get_judge_stats", "get_retrieval_entry", "get_retrieval_source",
+        "get_retrieval_stats", "get_run", "get_runs_history", "import_database_documents", "link_connector",
+        "list_ab_test_variants", "list_ab_tests", "list_agents", "list_app_embed_links", "list_app_instances",
+        "list_approval_channel_routes", "list_approvals", "list_apps", "list_connector_links",
+        "list_connector_logs", "list_connector_runs", "list_connectors", "list_database_collections",
+        "list_database_search_fields", "list_deployment_runs", "list_deployment_tests", "list_deployments",
+        "list_environments", "list_file_share_links", "list_files", "list_judge_runs", "list_judges",
+        "list_logs", "list_passkeys", "list_retrieval_entries", "list_retrieval_namespaces",
+        "list_retrieval_source_runs", "list_retrieval_sources", "list_runs", "list_sessions",
+        "list_user_credential_users", "list_user_credentials", "preview_ab_test_plan",
+        "purge_environment_queue", "record_run_costs", "redeploy_deployment", "reject_tool_call",
+        "remove_database_search_field", "rerun_run", "reset_passkey", "revoke_app_embed_link",
+        "revoke_file_share_link", "revoke_user_credential_user", "sync_retrieval_source", "trigger_judge",
+        "trigger_judge_bulk", "unlink_connector", "update_ab_test", "update_app",
+        "update_approval_channel_routes", "update_approval_config", "update_approval_routing_config",
+        "update_connector", "update_connector_link", "update_database_documents", "update_environment",
+        "update_file", "update_judge", "update_retrieval_source", "upload_retrieval_file",
+        "upload_retrieval_text", "write_file",
+    }),
     "email": frozenset({
         "list_folders", "search_messages", "get_message", "get_thread", "get_attachment", "create_draft",
         "send_email", "reply_email", "forward_email", "create_folder", "move_message", "copy_message",

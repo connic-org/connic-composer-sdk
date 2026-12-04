@@ -37,19 +37,20 @@ def test_old_connector_files_are_rewritten_to_deploy_the_same_with_their_comment
     old = """
         # The support bot
         type: telegram
-        mode: inbound
+        mode: inbound  # receives messages
         connection: support-bot
         config:
-          allowed_user_ids: ["123456789"]  # the support team
+            allowed_user_ids: ["123456789"]  # the support team
+        # Who handles it
         agents:
-          - order-processor
-          - name: audit-logger
-            files_required: true
+            - order-processor  # first responder
+            - name: audit-logger  # keeps the log
+              files_required: true
         environments:
-          Staging: {}
-          Production:
-            config:
-              allowed_user_ids: ["987654321"]
+            Staging: {}
+            Production:
+                config:
+                    allowed_user_ids: ["987654321"]
         """
     write_file(tmp_path / "connectors" / "support-bot.yaml", old)
 
@@ -57,7 +58,10 @@ def test_old_connector_files_are_rewritten_to_deploy_the_same_with_their_comment
 
     assert report.changed == ["connectors/support-bot.yaml"]
     text = (tmp_path / "connectors" / "support-bot.yaml").read_text()
-    assert "# The support bot" in text and "# the support team" in text
+    for comment in ("# The support bot", "# receives messages", "# the support team", "# first responder", "# keeps the log"):
+        assert comment in text
+    assert text.index("# Who handles it") < text.index("triggers:")
+    assert "\n    Staging: {}\n" in text
     rewritten = read_connector(tmp_path, "support-bot")
     assert rewritten.deprecations() == []
     assert rewritten.specs() == ConnectorFile.model_validate({**yaml.safe_load(dedent(old)), "key": "support-bot"}).specs()
@@ -67,49 +71,46 @@ def test_old_connector_files_are_rewritten_to_deploy_the_same_with_their_comment
     assert fix_deprecations(str(tmp_path)).changed == []
 
 
+LINK = "  - name: order-processor\n    outbound:\n      usage: {usage}\n      action_name: send_summary\n"
+
+
 @pytest.mark.parametrize(
-    ("key", "connector", "tool", "settings_note"),
+    ("key", "connector", "expected"),
     [
-        ("results", "type: webhook\nconfig:\n  outbound_url: https://example.com/results\n", "send", None),
         (
             "inbox",
-            "type: email\nconnection: support-mailbox\nconfig:\n  from_address: agent@example.com\n  default_to: ops@example.com\n",
-            "send_email",
-            "send_summary sent with default_to from connectors/inbox.yaml; pass it to connector:inbox.send_email as to",
+            "type: email\nmode: outbound\nconnection: support-mailbox\nconfig:\n  from_address: agent@example.com\n"
+            "  default_to: ops@example.com\nagents:\n" + LINK.format(usage="agent_tool"),
+            "pass it to connector:inbox.send_email as to",
         ),
         (
-            "ops", "type: teams\nconnection: ops-bot\nconfig:\n  channel: General\n", "send_message",
-            "connector:ops.send_message replies in the conversation that started the run; use "
-            "connector:ops.post_message to post to a channel",
+            "support",
+            'type: telegram\nmode: outbound\nconnection: support-bot\nconfig:\n  chat_id: "-100"\nagents:\n'
+            + LINK.format(usage="middleware"),
+            'call connector("support").send_message() instead',
+        ),
+        # A tool only one environment had
+        (
+            "tickets",
+            "type: jira\nmode: outbound\nconnection: acme-jira\nconfig:\n  project_key: OPS\nagents:\n  - order-processor\n"
+            "environments:\n  Production: {}\n  Staging:\n    agents:\n" + "".join(
+                f"    {line}\n" for line in LINK.format(usage="agent_tool").splitlines()
+            ),
+            "replace its send_summary tool (only in Staging) with connector:tickets.<tool>",
         ),
     ],
-    ids=["webhook", "email-default-to", "teams-channel"],
+    ids=["agent-tool", "middleware", "agent-tool-in-one-environment"],
 )
-def test_agent_tool_links_become_connector_tools_of_the_agent(tmp_path, key, connector, tool, settings_note):
+def test_files_whose_agents_use_them_as_tools_stay_unchanged_with_a_note(tmp_path, key, connector, expected):
     write_agent(tmp_path, "order-processor", "tools:\n  - web_search\n")
-    write_file(
-        tmp_path / "connectors" / f"{key}.yaml",
-        connector + dedent(
-            """
-            mode: outbound
-            agents:
-              - name: order-processor
-                outbound:
-                  usage: agent_tool
-                  action_name: send_summary
-            """
-        ),
-    )
+    write_file(tmp_path / "connectors" / f"{key}.yaml", connector)
+    before = {path: path.read_text() for path in tmp_path.rglob("*.yaml")}
 
     report = fix_deprecations(str(tmp_path))
 
-    agent = yaml.safe_load((tmp_path / "agents" / "order-processor.yaml").read_text())
-    assert agent["tools"] == ["web_search", f"connector:{key}.{tool}"]
-    assert read_connector(tmp_path, key).deprecations() == []
-    assert report.notes == [
-        f"agents/order-processor.yaml: the prompt names send_summary; the model sees this tool as {key}__{tool}",
-        *([f"agents/order-processor.yaml: {settings_note}"] if settings_note else []),
-    ]
+    assert report.changed == []
+    assert {path: path.read_text() for path in tmp_path.rglob("*.yaml")} == before
+    assert any(note.startswith("agents/order-processor.yaml: ") and expected in note for note in report.notes)
 
 
 def test_voice_files_on_the_same_number_are_named_for_merging(tmp_path):

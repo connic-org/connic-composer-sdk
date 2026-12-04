@@ -2125,7 +2125,7 @@ def test_tools_command_lists_nested_tool_modules(tmp_path, monkeypatch):
     assert "- lookup_invoice" in result.output
     assert "Use the exact module path under tools/" in result.output
     connector_line = next(line for line in result.output.splitlines() if "connectors/support-bot.yaml (telegram): " in line)
-    assert "delete_message, get_chat, get_chat_administrators" in connector_line
+    assert {"delete_message", "get_chat", "get_chat_administrators"} <= set(connector_line.split(": ", 1)[1].split(", "))
     assert "billing-alerts" not in result.output
     assert "Reference them as connector:<key>.<tool>" in result.output
 

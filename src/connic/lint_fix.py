@@ -1,7 +1,9 @@
 """``connic lint --fix``: rewrite deprecated settings in agents/ and connectors/ to their replacements.
 
-Files are edited in place with their comments, key order and quoting kept. A connector file is only written when the
-rewritten file deploys exactly like the old one. What has no automatic replacement is returned as a note.
+Files are edited in place with their comments, key order, indentation and quoting kept; comments on removed lines
+stay where those lines were. A connector file is only written when the rewritten file deploys exactly like the old
+one, so files with agent_tool or middleware links stay as they are. What has no automatic replacement is returned as
+a note.
 """
 
 from __future__ import annotations
@@ -15,10 +17,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from ruamel.yaml.error import CommentMark
+from ruamel.yaml.tokens import CommentToken
 from ruamel.yaml.util import load_yaml_guess_indent
 
-from .connector_fields import split_config
-from .connector_schema import CALL_TYPES, AgentLink, ConnectorFile
+from .connector_fields import LEVEL_SECTIONS, split_config
+from .connector_schema import CALL_TYPES, DEV, AgentLink, ConnectorFile
 from .core import AgentConfig
 from .loader import ProjectLoader
 from .project_paths import contained_source
@@ -55,14 +59,6 @@ class FixReport:
     notes: List[str] = field(default_factory=list)
 
 
-@dataclass
-class _Action:
-    agent: str
-    usage: str
-    action_name: str
-    settings: List[str]
-
-
 def access_replacement(config: AgentConfig) -> Dict[str, Any]:
     """The access block that replaces an agent's deprecated database, retrieval and files settings."""
     # Rules that are always true print as YAML true, as people write them.
@@ -70,6 +66,21 @@ def access_replacement(config: AgentConfig) -> Dict[str, Any]:
         resource: {scope: {op: rule == "true" or rule for op, rule in ops.items()} for scope, ops in scopes.items()}
         for resource, scopes in config.access_rules().items()
     }
+
+
+def _mapping_indent(text: str) -> int:
+    """How far the file indents nested mappings; 2 when it has none."""
+    parent = None
+    for line in text.splitlines():
+        content = line.split(" #", 1)[0].rstrip()
+        if not content.strip() or content.lstrip().startswith("#"):
+            continue
+        column = len(content) - len(content.lstrip(" "))
+        item = content.lstrip().startswith("- ")
+        if parent is not None and column > parent and not item:
+            return column - parent
+        parent = column if content.endswith(":") and not item else None
+    return 2
 
 
 class _Files:
@@ -87,7 +98,7 @@ class _Files:
             rt = YAML()
             rt.preserve_quotes = True
             rt.width = 4096
-            rt.indent(mapping=2, sequence=offset + 2, offset=offset)
+            rt.indent(mapping=_mapping_indent(text), sequence=offset + 2, offset=offset)
             self._loaded[path] = (rt, rt.load(text), text)
         return self._loaded[path][1]
 
@@ -110,39 +121,180 @@ class _Files:
         return sorted(changed)
 
 
-def _entry(agent: str, settings: Dict[str, Any]) -> Any:
-    if not settings:
-        return agent
-    entry = CommentedMap(agent=agent)
-    for name, value in settings.items():
-        entry[name] = copy.deepcopy(value)
-    return entry
+def _keys(node: Any) -> List[Any]:
+    return list(node) if isinstance(node, CommentedMap) else list(range(len(node)))
 
 
-def _entries(
-    connector: ConnectorFile, links: List[AgentLink], raw_links: Any, settings: Dict[str, Any],
-) -> Tuple[str, List[Any], List[_Action]]:
-    """The section an old-shape file's agents move to, its entries, and the agent_tool and middleware links."""
-    receives = connector.mode in ("inbound", "sync")
-    section = "triggers" if receives else "calls" if connector.type in CALL_TYPES else "results"
+def _nested(node: Any) -> bool:
+    return isinstance(node, (CommentedMap, CommentedSeq)) and not node.fa.flow_style()
+
+
+def _leaf(node: Any, key: Any) -> Tuple[Any, Any]:
+    """Where ruamel keeps the comment below ``node[key]``: on its last line, inside nested blocks."""
+    value = node[key]
+    return _leaf(value, _keys(value)[-1]) if _nested(value) and value else (node, key)
+
+
+def _token(node: Any, key: Any, create: bool = False) -> Optional[CommentToken]:
+    slot = 0 if isinstance(node, CommentedSeq) else 2
+    item = node.ca.items.setdefault(key, [None, None, None, None]) if create else node.ca.items.get(key)
+    if create and item[slot] is None:
+        item[slot] = CommentToken("\n", CommentMark(0))
+    return item[slot] if item else None
+
+
+def _below(node: Any, key: Any) -> str:
+    """Remove the comment lines below ``node[key]`` and return them; the comment on its line stays."""
+    token = _token(*_leaf(node, key))
+    if token is None:
+        return ""
+    line, _, below = token.value.partition("\n")
+    token.value = line + "\n"
+    return below
+
+
+def _append(node: Any, key: Any, text: str) -> None:
+    _token(*_leaf(node, key), create=True).value += text
+
+
+class _Comments:
+    """The comment lines between the items of a document, kept by the item below them while items are removed,
+    renamed and added, then put back above that item or the next one left."""
+
+    def __init__(self, doc: Any):
+        self._doc = doc
+        self._blocks: List[Tuple[Any, List[Any], Dict[Any, str]]] = []
+        self._detach(doc)
+        self._end = _below(doc, list(doc)[-1]) if doc else ""
+
+    def _detach(self, node: Any) -> None:
+        if not _nested(node):
+            return
+        keys = _keys(node)
+        blocks = {}
+        for previous, key in zip(keys, keys[1:]):
+            below = _below(node, previous)
+            if below:
+                blocks[key] = below
+        self._blocks.append((node, keys, blocks))
+        for key in keys:
+            self._detach(node[key])
+
+    def _of(self, node: Any) -> Tuple[List[Any], Dict[Any, str]]:
+        return next(((keys, blocks) for item, keys, blocks in self._blocks if item is node), ([], {}))
+
+    def rename(self, mapping: CommentedMap, old: str, new: str) -> None:
+        mapping.insert(list(mapping).index(old), new, mapping.pop(old))
+        if old in mapping.ca.items:
+            mapping.ca.items[new] = mapping.ca.items.pop(old)
+        keys, blocks = self._of(mapping)
+        if old in keys:
+            keys[keys.index(old)] = new
+        if old in blocks:
+            blocks[new] = blocks.pop(old)
+
+    def drop(self, mapping: CommentedMap, key: str) -> None:
+        """Remove ``key``; the comments on its lines stay where it was."""
+        keys, blocks = self._of(mapping)
+        text = self._lines(mapping, key)
+        mapping.pop(key)
+        if text and key in keys:
+            blocks[key] = blocks.get(key, "") + text
+
+    def _lines(self, node: Any, key: Any) -> str:
+        token, value = _token(node, key), node[key]
+        if token is None:
+            text = ""
+        elif _nested(value):
+            # The comment on a block's first line and the comment lines above its first item
+            text = token.value.lstrip("\n")
+        else:
+            line = token.value.partition("\n")[0]
+            text = line + "\n" if line else ""
+        if _nested(value):
+            keys, blocks = self._of(value)
+            for child in keys:
+                text += blocks.get(child, "") + (self._lines(value, child) if child in _keys(value) else "")
+        return text
+
+    def attach(self) -> None:
+        # Inner blocks first, so text that shares a line with an outer block keeps its order.
+        for node, keys, blocks in reversed(self._blocks):
+            current = _keys(node)
+            for index, key in enumerate(keys):
+                if key not in blocks:
+                    continue
+                target = next((later for later in keys[index:] if later in current), None)
+                if target is None:
+                    if current:
+                        _append(node, current[-1], blocks[key])
+                elif current.index(target):
+                    _append(node, current[current.index(target) - 1], blocks[key])
+                elif isinstance(node, CommentedMap):
+                    above = node.ca.items.setdefault(target, [None, None, None, None])
+                    above[1] = [*(above[1] or []), CommentToken(blocks[key], CommentMark(0))]
+        if self._end:
+            _append(self._doc, list(self._doc)[-1], self._end)
+
+
+def _copy(value: Any) -> Any:
+    """A copy of a value for another entry, without the comment ruamel keeps on it."""
+    value = copy.deepcopy(value)
+    if isinstance(value, (CommentedMap, CommentedSeq)):
+        value.ca.comment = None
+    return value
+
+
+def _add_settings(entry: CommentedMap, settings: Dict[str, Any], moved: CommentedMap) -> None:
+    """Put entry settings after the agent, with the comments they had in config."""
+    for offset, (name, value) in enumerate(settings.items(), 1):
+        entry.insert(offset, name, _copy(value))
+        if name in moved.ca.items:
+            entry.ca.items[name] = copy.deepcopy(moved.ca.items[name])
+
+
+def _convert_entries(comments: _Comments, agents: CommentedSeq, settings: Dict[str, Any], moved: CommentedMap) -> None:
+    """Turn the agents of an old-shape file into entries of its new section, in place to keep their comments."""
+    for index, item in enumerate(agents):
+        if isinstance(item, str):
+            if not settings:
+                continue
+            entry = CommentedMap(agent=item)
+            line = agents.ca.items.pop(index, None)
+            if line is not None:
+                entry.ca.items["agent"] = [None, None, line[0], None]
+            agents[index] = entry
+        else:
+            entry = item
+            comments.rename(entry, "name", "agent")
+            if "outbound" in entry:
+                source = _take(entry["outbound"], {"source"})
+                comments.drop(entry, "outbound")
+                if "source" in source:
+                    entry["source"] = source["source"]
+                    if "source" in source.ca.items:
+                        entry.ca.items["source"] = source.ca.items["source"]
+        _add_settings(entry, settings, moved)
+
+
+def _new_entries(links: List[AgentLink], raw_links: Any, settings: Dict[str, Any], moved: CommentedMap) -> List[Any]:
+    """Entries for the file's agents with an environment's settings."""
     # The links as written, to keep how their source lists are written.
     written = {item["name"]: item for item in raw_links or [] if isinstance(item, dict)}
-    entries, actions = [], []
+    entries = []
     for link in links:
-        extra = dict(settings)
+        entry = CommentedMap(agent=link.name)
+        _add_settings(entry, settings, moved)
         if link.files_required:
-            extra["files_required"] = True
-        if link.outbound is not None and link.outbound.usage != "automatic":
-            actions.append(_Action(link.name, link.outbound.usage, link.outbound.action_name, sorted(settings)))
-            continue
+            entry["files_required"] = True
         if link.outbound is not None and link.outbound.source is not None:
-            extra["source"] = written[link.name]["outbound"]["source"]
-        entries.append(_entry(link.name, extra))
-    return section, entries, actions
+            entry["source"] = _copy(written[link.name]["outbound"]["source"])
+        entries.append(entry if len(entry) > 1 else link.name)
+    return entries
 
 
 def _take(config: Any, names: set[str]) -> CommentedMap:
-    """Remove ``names`` from a raw config, with the comments that follow them."""
+    """Remove ``names`` from a raw config, with the comments on their lines."""
     taken = CommentedMap()
     if not isinstance(config, CommentedMap):
         return taken
@@ -161,25 +313,14 @@ def _place(mapping: CommentedMap, at: str, items: List[Tuple[str, Any]]) -> None
         mapping.insert(index + offset, name, value)
 
 
-def _with_comments(entries: List[Any], settings: CommentedMap) -> None:
-    """Keep the comments of moved settings on the first entry that has them."""
-    for entry in entries:
-        if isinstance(entry, CommentedMap):
-            for name, comment in settings.ca.items.items():
-                if name in entry:
-                    entry.ca.items[name] = comment
-            return
-
-
-def _comparable(connector: ConnectorFile) -> List[Tuple[Optional[str], Dict[str, Any]]]:
-    return [(environment, {**spec, "actions": []}) for environment, spec in connector.specs()]
-
-
-def _convert_connector(files: _Files, path: Path, connectors_dir: Path, connector: ConnectorFile) -> List[_Action]:
-    """Rewrite an old-shape connector file; raises ValueError when the result wouldn't deploy the same."""
+def _convert_connector(files: _Files, path: Path, connectors_dir: Path, connector: ConnectorFile) -> None:
+    """Rewrite an old-shape connector file without agent_tool or middleware links; raises ValueError when the result
+    wouldn't deploy the same."""
     doc = files.load(path, connectors_dir)
+    comments = _Comments(doc)
     receives = connector.mode in ("inbound", "sync")
     level = "trigger" if receives else "call" if connector.type in CALL_TYPES else "result"
+    section = LEVEL_SECTIONS[level]
 
     def entry_settings(config: Any) -> set[str]:
         names = dict.fromkeys(config or {})
@@ -188,20 +329,6 @@ def _convert_connector(files: _Files, path: Path, connectors_dir: Path, connecto
     config = doc.get("config")
     moved = _take(config, entry_settings(config))
     top_settings = {name: value for name, value in moved.items() if value is not None}
-    top_links = connector.agents or []
-    top_raw_links = doc.get("agents")
-    section, entries, actions = _entries(connector, top_links, top_raw_links, top_settings)
-    _with_comments(entries, moved)
-
-    if connector.type in ("http", "mcp") and receives:
-        if not isinstance(config, CommentedMap):
-            config = CommentedMap()
-            _place(doc, "config" if "config" in doc else "mode", [("config", config)])
-        config.insert(0, "sync", connector.mode == "sync")
-    elif isinstance(config, CommentedMap) and not config:
-        doc.pop("config")
-    doc.pop("mode", None)
-    _place(doc, "agents", [(section, CommentedSeq(entries))] if entries else [])
 
     overrides = [
         (doc["environments"][name], override)
@@ -218,63 +345,75 @@ def _convert_connector(files: _Files, path: Path, connectors_dir: Path, connecto
         settings = {
             name: value for name, value in {**top_settings, **override_moved}.items() if value is not None
         }
-        links, raw_links = (override.agents, raw.get("agents")) if override.agents is not None else (top_links, top_raw_links)
-        override_section, override_entries, override_actions = _entries(connector, links, raw_links, settings)
-        _with_comments(override_entries, override_moved)
-        actions += override_actions
+        if override.agents is None:
+            # Built before the file's own agents become entries below.
+            raw[section] = CommentedSeq(_new_entries(connector.agents or [], doc.get("agents"), settings, override_moved))
+        else:
+            _convert_entries(comments, raw["agents"], settings, override_moved)
+            comments.rename(raw, "agents", section)
         if isinstance(override_config, CommentedMap) and not override_config:
-            raw.pop("config")
-        _place(raw, "agents", [(override_section, CommentedSeq(override_entries))])
+            comments.drop(raw, "config")
+
+    if doc.get("agents") is not None:
+        _convert_entries(comments, doc["agents"], top_settings, moved)
+        comments.rename(doc, "agents", section)
+    if connector.type in ("http", "mcp") and receives:
+        if not isinstance(config, CommentedMap):
+            config = CommentedMap()
+            doc.insert(list(doc).index("config" if "config" in doc else "mode"), "config", config)
+        config.insert(0, "sync", connector.mode == "sync")
+    elif isinstance(config, CommentedMap) and not config:
+        comments.drop(doc, "config")
+    comments.drop(doc, "mode")
+    comments.attach()
 
     rewritten = yaml.safe_load(files.render(path))
-    if _comparable(ConnectorFile.model_validate({**rewritten, "key": connector.key})) != _comparable(connector):
+    if ConnectorFile.model_validate({**rewritten, "key": connector.key}).specs() != connector.specs():
         raise ValueError("the new shape would deploy differently")
-    return actions
 
 
-def _agent_tool_notes(
-    files: _Files, loader: ProjectLoader, connector: ConnectorFile, actions: List[_Action], agents: Dict[str, AgentConfig],
-) -> List[str]:
-    notes = []
-    tool = SEND_TOOLS.get(connector.type)
-    ref = f"connector:{connector.key}.{tool}" if tool else f"connector:{connector.key}.<tool>"
-    for action in {(action.agent, action.usage, action.action_name): action for action in actions}.values():
-        config = agents.get(action.agent)
-        where = config.source_path if config is not None else f"agent '{action.agent}'"
-        if action.usage == "middleware":
+def _action_notes(connector: ConnectorFile, agents: Dict[str, AgentConfig]) -> List[str]:
+    """What to change by hand for an old-shape file whose agents use it as a tool or from middleware."""
+    key, tool = connector.key, SEND_TOOLS.get(connector.type)
+    variants = connector.specs()
+    actions: Dict[Tuple[str, str, str], Tuple[set[str], List[Optional[str]]]] = {}
+    for environment, spec in variants:
+        for action in spec["actions"]:
+            outbound = action["outbound"]
+            settings, environments = actions.setdefault((action["agent"], outbound["usage"], outbound["action_name"]), (set(), []))
+            settings.update(action["settings"])
+            environments.append(environment)
+
+    notes = [
+        f"connectors/{key}.yaml: not rewritten, since agents use it as a tool or from middleware; change them as noted, "
+        "then replace mode and agents as lint shows"
+    ]
+    tools = "" if tool else f"; `connic tools` lists the tools of connectors/{key}.yaml"
+    for (agent, usage, action_name), (settings, environments) in actions.items():
+        config = agents.get(agent)
+        where = config.source_path if config is not None else f"agent '{agent}'"
+        if len(environments) == len(variants):
+            only = ""
+        elif None in environments:
+            only = f" (not in {DEV})"
+        else:
+            only = f" (only in {', '.join(environments)})"
+        if usage == "middleware":
+            target, post = f'connector("{key}").{tool or "<tool>"}()', f'connector("{key}").post_message()'
+            notes.append(f'{where}: its middleware sends with send_connector("{action_name}"){only}; call {target} instead{tools}')
+        else:
+            target, post = f"connector:{key}.{tool or '<tool>'}", f"connector:{key}.post_message"
+            notes.append(f"{where}: replace its {action_name} tool{only} with {target}{tools}")
+            if tool and config is not None and action_name in str(config.system_prompt or ""):
+                notes.append(f"{where}: the prompt names {action_name}; the model sees this tool as {key}__{tool}")
+        if settings and connector.type == "teams":
+            notes.append(f"{where}: {target} replies in the conversation that started the run; use {post} to post to a channel")
+        elif settings:
+            names = sorted(settings)
+            arguments = ", ".join("to" if name == "default_to" else name for name in names)
             notes.append(
-                f"{where}: its middleware sends with send_connector(\"{action.action_name}\"); "
-                f"call connector(\"{connector.key}\").{tool or '<tool>'}() instead"
-            )
-            continue
-        if config is None or tool is None:
-            notes.append(
-                f"{where}: replace its {action.action_name} tool with {ref}; `connic tools` lists the tools of "
-                f"connectors/{connector.key}.yaml"
-            )
-            continue
-        listed = [item if isinstance(item, str) else next(iter(item)) for item in config.tools or []]
-        if ref not in listed:
-            doc = files.load(loader.project_root / config.source_path, loader.agents_dir)
-            if doc.get("tools") is None:
-                doc["tools"] = CommentedSeq()
-            doc["tools"].append(ref)
-        if action.action_name in str(config.system_prompt or ""):
-            notes.append(
-                f"{config.source_path}: the prompt names {action.action_name}; the model sees this tool as "
-                f"{connector.key}__{tool}"
-            )
-        if action.settings and connector.type == "teams":
-            notes.append(
-                f"{config.source_path}: {ref} replies in the conversation that started the run; use "
-                f"connector:{connector.key}.post_message to post to a channel"
-            )
-        elif action.settings:
-            arguments = ", ".join("to" if name == "default_to" else name for name in action.settings)
-            notes.append(
-                f"{config.source_path}: {action.action_name} sent with {', '.join(action.settings)} from "
-                f"connectors/{connector.key}.yaml; pass {'it' if len(action.settings) == 1 else 'them'} to {ref} "
-                f"as {arguments}"
+                f"{where}: {action_name} sent with {', '.join(names)} from connectors/{key}.yaml; pass "
+                f"{'it' if len(names) == 1 else 'them'} to {target} as {arguments}"
             )
     return notes
 
@@ -357,15 +496,18 @@ def fix_deprecations(project_root: str = ".") -> FixReport:
     for key, connector in connectors.items():
         if connector.mode is None:
             continue
+        # Agents that use the connector as a tool or from middleware change with it, which needs a person.
+        if any(spec["actions"] for _, spec in connector.specs()):
+            report.notes += _action_notes(connector, agents)
+            continue
         path = loader.connectors_dir / f"{key}.yaml"
         try:
-            actions = _convert_connector(files, path, loader.connectors_dir, connector)
+            _convert_connector(files, path, loader.connectors_dir, connector)
         except ValueError:
             files.forget(path)
             report.notes.append(f"connectors/{key}.yaml: can't be rewritten automatically; lint shows the new shape")
             continue
         converted.append(connector)
-        report.notes += _agent_tool_notes(files, loader, connector, actions, agents)
     report.notes += _same_line_notes(converted, connectors)
 
     report.changed = files.write()

@@ -330,6 +330,7 @@ TELEGRAM = {"type": "telegram", "connection": "support-bot"}
          "results: agent 'order-processor': topic is required"),
         ({"type": "jira", "connection": "acme-jira", "triggers": [{"agent": "order-processor", "events": ["jira:issue_created"]}]},
          "triggers: agent 'order-processor': jql is required"),
+        ({"type": "gitlab", "connection": "acme-gitlab", "results": ["order-processor"]}, "config.project is required"),
         ({"type": "webhook", "bridge": "cluster"}, "http connectors use a bridge only to reach config.outbound_url"),
         # Values that don't match the field type
         ({"type": "websocket", "config": {"session_timeout": "soon"}}, "config.session_timeout must be a whole number"),
@@ -699,8 +700,18 @@ def test_check_entry_checks_the_settings_of_one_entry(connector_type, level, set
         ({"type": "twilio", "connection": "twilio-main", "config": {"phone_number": "+4930123456", "max_wait_seconds": 10},
           "agents": ["phone-agent"]},
          {"triggers": [{"agent": "phone-agent", "settings": {"max_wait_seconds": 10}, "files_required": False}], "calls": []}),
+        # Outbound GitLab files had no project.
+        ({"type": "gitlab", "mode": "outbound", "connection": "acme-gitlab", "agents": [
+            "order-processor", {"name": "audit-logger", "outbound": {"usage": "agent_tool", "action_name": "comment"}},
+        ]},
+         {"config": {}, "results": [{"agent": "order-processor", "settings": {}, "source": None}], "actions": [
+             {"agent": "audit-logger", "outbound": {"usage": "agent_tool", "action_name": "comment"}, "settings": {}},
+         ]}),
     ],
-    ids=["inbound", "automatic-outbound", "agent-tool", "sync", "mcp-inbound", "outbound-voice", "voice-without-mode"],
+    ids=[
+        "inbound", "automatic-outbound", "agent-tool", "sync", "mcp-inbound", "outbound-voice", "voice-without-mode",
+        "gitlab-outbound-without-project",
+    ],
 )
 def test_old_shape_files_convert_with_a_deprecation_warning(data, expected):
     old = connector(**data)
@@ -721,8 +732,12 @@ def test_old_shape_files_convert_with_a_deprecation_warning(data, expected):
         ({"type": "webhook"}, {"mode": "sync", "agents": ["order-processor"]}),
         ({"type": "twilio", "connection": "twilio-main", "config": {"phone_number": "+4930123456"}},
          {"mode": "outbound", "config": {"phone_number": "+4930123456", "to": "+4915112345678"}, "agents": ["phone-agent"]}),
+        (TELEGRAM, {"mode": "inbound", "environments": {
+            "Staging": {"agents": ["order-processor"]},
+            "Production": {"agents": ["audit-logger"], "config": {"allowed_user_ids": ["123456789"]}},
+        }}),
     ],
-    ids=["inbound", "outbound", "sync", "outbound-voice"],
+    ids=["inbound", "outbound", "sync", "outbound-voice", "agents-per-environment"],
 )
 def test_old_shape_deprecation_shows_a_file_that_deploys_the_same(base, old):
     legacy = connector(**{**base, **old})

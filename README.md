@@ -93,6 +93,8 @@ my-agents/
 │   └── billing.py
 ├── middleware/
 │   └── support-assistant.py
+├── connectors/
+│   └── support-bot.yaml        # optional — connectors declared in code
 ├── schemas/
 └── requirements.txt
 ```
@@ -226,6 +228,40 @@ The agent can type into the focused field, hold and release keys, double-click, 
 
 `web_browser_upload(target, download_id=None, path=None)` selects a file for upload. Pass exactly one of `download_id` for a file in the same browser session or `path` for a project file of up to 100 MiB.
 
+### Connectors
+
+A connector connects agents to one target in another system, such as a Telegram bot, a mailbox, a Kafka topic, or a webhook endpoint. Declare it in `connectors/<key>.yaml`: the file name is the connector's key, and deploys create, update, and retire it. See [Connectors in code](https://connic.co/docs/v1/connectors/in-code).
+
+```yaml
+# connectors/support-bot.yaml
+type: telegram
+connection: support-bot           # saved Connection, by name or ID
+triggers:                         # agents the connector starts
+  - agent: support-assistant
+    allowed_user_ids: ["123456789"]
+results:                          # agents whose results the connector sends
+  - agent: support-assistant
+    source: [support-bot]         # only runs this connector started
+environments:                     # omit to deploy to every environment
+  Staging: {}
+  Production:
+    connection: support-bot-prod
+```
+
+`config` holds the connector-level settings; the settings of each trigger, result, and call sit on its entry. `calls` lists the voice agents that place calls from a `twilio`, `telnyx`, or `sip` number. A connector without entries only offers its tools.
+
+Agents get a connector's [tools](https://connic.co/docs/v1/connectors#agent-tools) by listing `connector:<key>.<tool>` in `tools` or `discoverable_tools`, such as `connector:support-bot.get_chat`. `connector:<key>.*` lists all of them, and `*` matches part of a name, as in `connector:support-bot.get_*`. `connic tools` lists the tools of each file in `connectors/`. Middleware, tools, and hooks call them with `connector`:
+
+```python
+from connic.tools import connector
+
+async def after(response, context):
+    await connector("ops-slack").post_message(channel_id="C0123456789", text=response)
+    return response
+```
+
+Files with `mode:` and `agents:` still deploy until April 30, 2027; `connic lint` prints the `triggers`, `results`, and `calls` that replace them.
+
 ### Human Input and Approvals
 
 ```yaml
@@ -302,7 +338,7 @@ Related docs:
 | `connic skill`                        | Install the project skill and offer detected client plugins     |
 | `connic update [--check|--sdk|--skill|--enable-reminders]` | Check for or install available SDK and skill updates, or enable reminders |
 | `connic login`                        | Save project credentials in `.connic`                           |
-| `connic lint`                         | Validate agents, tools, middleware, and schemas locally         |
+| `connic lint`                         | Validate agents, tools, middleware, schemas, and connectors locally |
 | `connic tools`                        | List custom Python tools and tools for connectors in `connectors/` |
 | `connic dev`                          | Choose a reusable named cloud dev environment or a quick test   |
 | `connic dev [name]`                   | Start or reconnect to a named dev environment directly          |
@@ -324,9 +360,11 @@ Run `connic <command> --help` for flags and examples.
 - unresolved tool references
 - duplicate agent names
 - schema and middleware loading problems
+- connector files in `connectors/` with invalid settings, settings at the wrong level, or entries for missing agents
+- `connector:<key>.<tool>` references to tools the connector's type doesn't have
 - test suites in `tests/` with schema errors or references to missing agents or apps
 
-`connic lint --fix` first rewrites deprecated settings that have an exact replacement, such as connector files with `mode:` and `agents:`, and keeps the files' comments. It lists what is left to change by hand.
+`connic lint --fix` first rewrites deprecated settings that have an exact replacement, such as connector files with `mode:` and `agents:`. Comments, key order, and indentation stay; comments on removed lines such as `mode:` stay where the line was. A connector file is written only when it deploys the same, so files with `usage: agent_tool` or `middleware` links stay unchanged: their agents change with them. It lists what is left to change by hand, with the `connector:<key>.<tool>` or `connector("<key>")` call that replaces each of those links.
 
 ### Hot-Reload Testing
 
