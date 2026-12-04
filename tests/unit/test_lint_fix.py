@@ -1,5 +1,6 @@
 from textwrap import dedent
 
+import pytest
 import yaml
 from click.testing import CliRunner
 
@@ -66,29 +67,49 @@ def test_old_connector_files_are_rewritten_to_deploy_the_same_with_their_comment
     assert fix_deprecations(str(tmp_path)).changed == []
 
 
-def test_agent_tool_links_become_connector_tools_of_the_agent(tmp_path):
+@pytest.mark.parametrize(
+    ("key", "connector", "tool", "settings_note"),
+    [
+        ("results", "type: webhook\nconfig:\n  outbound_url: https://example.com/results\n", "send", None),
+        (
+            "inbox",
+            "type: email\nconnection: support-mailbox\nconfig:\n  from_address: agent@example.com\n  default_to: ops@example.com\n",
+            "send_email",
+            "send_summary sent with default_to from connectors/inbox.yaml; pass it to connector:inbox.send_email as to",
+        ),
+        (
+            "ops", "type: teams\nconnection: ops-bot\nconfig:\n  channel: General\n", "send_message",
+            "connector:ops.send_message replies in the conversation that started the run; use "
+            "connector:ops.post_message to post to a channel",
+        ),
+    ],
+    ids=["webhook", "email-default-to", "teams-channel"],
+)
+def test_agent_tool_links_become_connector_tools_of_the_agent(tmp_path, key, connector, tool, settings_note):
     write_agent(tmp_path, "order-processor", "tools:\n  - web_search\n")
     write_file(
-        tmp_path / "connectors" / "results.yaml",
-        """
-        type: webhook
-        mode: outbound
-        config:
-          outbound_url: https://example.com/results
-        agents:
-          - name: order-processor
-            outbound:
-              usage: agent_tool
-              action_name: send_summary
-        """,
+        tmp_path / "connectors" / f"{key}.yaml",
+        connector + dedent(
+            """
+            mode: outbound
+            agents:
+              - name: order-processor
+                outbound:
+                  usage: agent_tool
+                  action_name: send_summary
+            """
+        ),
     )
 
     report = fix_deprecations(str(tmp_path))
 
     agent = yaml.safe_load((tmp_path / "agents" / "order-processor.yaml").read_text())
-    assert agent["tools"] == ["web_search", "connector:results.send"]
-    assert read_connector(tmp_path, "results").deprecations() == []
-    assert report.notes == ["agents/order-processor.yaml: the prompt names send_summary, which is connector:results.send now"]
+    assert agent["tools"] == ["web_search", f"connector:{key}.{tool}"]
+    assert read_connector(tmp_path, key).deprecations() == []
+    assert report.notes == [
+        f"agents/order-processor.yaml: the prompt names send_summary; the model sees this tool as {key}__{tool}",
+        *([f"agents/order-processor.yaml: {settings_note}"] if settings_note else []),
+    ]
 
 
 def test_voice_files_on_the_same_number_are_named_for_merging(tmp_path):
@@ -138,7 +159,7 @@ def test_lint_fix_replaces_deprecated_agent_settings(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli.main, ["lint", "--fix"])
 
     assert result.exit_code == 0, result.output
-    assert "rewrote agents/order-processor.yaml" in result.output
+    assert "Rewrote agents/order-processor.yaml" in result.output
     assert "deprecated;" not in result.output
     agent = yaml.safe_load((tmp_path / "agents" / "order-processor.yaml").read_text())
     assert agent["mcp_servers"][0]["credential"] == {"name": "sisense", "user": "context.user_id"}

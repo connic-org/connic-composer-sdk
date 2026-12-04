@@ -1648,7 +1648,7 @@ def lint(verbose: bool, fix: bool):
         _step("Fixing deprecated settings...")
         report = fix_deprecations()
         for path in report.changed:
-            _ok(f"rewrote {path}")
+            _ok(f"Rewrote {path}")
         if not report.changed:
             _info("Nothing to rewrite")
         for note in report.notes:

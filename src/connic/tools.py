@@ -140,7 +140,7 @@ def connector(key: str) -> Any:
         An object whose attributes are the connector's tools. Await them with the tool's parameters.
 
     Example:
-        chat = await connector("support-bot").get_chat(chat_id=-1001234567890)
+        chat = await connector("support-bot").get_chat(chat_id="-1001234567890")
     """
     return _ConnectorTools()
 

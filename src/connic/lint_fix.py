@@ -260,11 +260,21 @@ def _agent_tool_notes(
                 doc["tools"] = CommentedSeq()
             doc["tools"].append(ref)
         if action.action_name in str(config.system_prompt or ""):
-            notes.append(f"{config.source_path}: the prompt names {action.action_name}, which is {ref} now")
-        if action.settings:
+            notes.append(
+                f"{config.source_path}: the prompt names {action.action_name}; the model sees this tool as "
+                f"{connector.key}__{tool}"
+            )
+        if action.settings and connector.type == "teams":
+            notes.append(
+                f"{config.source_path}: {ref} replies in the conversation that started the run; use "
+                f"connector:{connector.key}.post_message to post to a channel"
+            )
+        elif action.settings:
+            arguments = ", ".join("to" if name == "default_to" else name for name in action.settings)
             notes.append(
                 f"{config.source_path}: {action.action_name} sent with {', '.join(action.settings)} from "
-                f"connectors/{connector.key}.yaml; {ref} takes them as arguments"
+                f"connectors/{connector.key}.yaml; pass {'it' if len(action.settings) == 1 else 'them'} to {ref} "
+                f"as {arguments}"
             )
     return notes
 
