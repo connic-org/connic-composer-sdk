@@ -1310,6 +1310,7 @@ def test_connector_tool_refs_resolve_against_the_connector_type(tmp_path):
           - connector:support-bot.get_chat
           - connector:support-bot.delete_message: context.user.role == 'admin'
           - connector:helpdesk.get_issue
+          - connector:ops-watch.rerun_run
         discoverable_tools:
           - connector:support-bot.get_chat_*
         approval:
@@ -1318,7 +1319,7 @@ def test_connector_tool_refs_resolve_against_the_connector_type(tmp_path):
         """,
     )
 
-    loader = ProjectLoader(str(tmp_path), connector_types={"helpdesk": "jira"})
+    loader = ProjectLoader(str(tmp_path), connector_types={"helpdesk": "jira", "ops-watch": "connic"})
     agent = loader.load_agent("moderator")
 
     assert loader._load_errors == []
@@ -1327,6 +1328,7 @@ def test_connector_tool_refs_resolve_against_the_connector_type(tmp_path):
         ("support-bot__get_chat", "connector:support-bot.get_chat", None),
         ("support-bot__delete_message", "connector:support-bot.delete_message", "context.user.role == 'admin'"),
         ("helpdesk__get_issue", "connector:helpdesk.get_issue", None),
+        ("ops-watch__rerun_run", "connector:ops-watch.rerun_run", None),
     ]
     assert all(tool.is_predefined and tool.func is None for tool in agent.tools)
     assert [(tool.name, tool.ref) for tool in agent.discoverable_tools] == [
@@ -1417,6 +1419,8 @@ def test_connector_tool_refs_resolve_only_to_files_deployed_to_the_environment(t
         ("connector:support-bot", "Invalid connector tool reference 'connector:support-bot'"),
         ("connector:missing.get_chat", "Connector 'missing' not found in connectors/ or the environment"),
         (f"connector:{'a' * 56}.get_chat", f"The model sees this tool as '{'a' * 56}__get_chat', 66 characters (max: 64)"),
+        # connic tools act in the connector's environment, so project-wide ones aren't among them.
+        ("connector:ops-watch.list_budget_alerts", "Tool 'list_budget_alerts' not found in connic connector 'ops-watch'"),
     ],
 )
 def test_connector_tool_reference_errors_are_reported(tmp_path, tool_ref, expected_error):
@@ -1434,7 +1438,7 @@ def test_connector_tool_reference_errors_are_reported(tmp_path, tool_ref, expect
         """,
     )
 
-    loader = ProjectLoader(str(tmp_path), connector_types={"a" * 56: "telegram"})
+    loader = ProjectLoader(str(tmp_path), connector_types={"a" * 56: "telegram", "ops-watch": "connic"})
     agents = loader.load_agents()
 
     assert [agent.tools for agent in agents] == [[]]

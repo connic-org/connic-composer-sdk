@@ -104,7 +104,7 @@ _TELEGRAM_CHAT_ID_PATTERN = re.compile(r"^-?[1-9][0-9]*$")
 
 _TYPE_ALIASES = {"webhook": "http"}
 SECTIONS = ("triggers", "results", "calls")
-# Modes of old-shape files, by type; the types not listed had inbound and outbound.
+# Modes of old-shape files, by type; the types not listed had inbound and outbound. connic never had the old shape.
 _LEGACY_MODES: Dict[str, Tuple[str, ...]] = {
     "http": ("inbound", "outbound", "sync"),
     "cron": ("inbound",),
@@ -434,6 +434,8 @@ class ConnectorFile(BaseModel):
             raise ValueError(
                 "the file mixes mode and agents with triggers, results and calls; use only triggers, results and calls"
             )
+        if old and self.type == "connic":
+            raise ValueError("connic connectors don't use mode and agents; list the agents they start under triggers")
         if old:
             modes = _LEGACY_MODES.get(self.type, ("inbound", "outbound"))
             if self.mode is None:
@@ -491,9 +493,6 @@ class ConnectorFile(BaseModel):
             if key.startswith("_"):
                 raise ValueError(f"config.{key} is reserved for connic")
         sections = {section for section in SECTIONS if spec[section]} | ({"results"} if sends else set())
-        # Old-shape outbound GitLab files had no project.
-        if self.type == "gitlab" and self.mode != "outbound" and "project" not in spec["config"]:
-            raise ValueError("config.project is required")
         config = check_config(self.type, spec["config"], sections=sections)
         check_destination(self.type, config, bridge=spec["bridge"])
         if self.type == "s3" and config.get("include_content") is True:

@@ -16,7 +16,7 @@ from pydantic import TypeAdapter
 from pydantic.errors import PydanticUndefinedAnnotation, PydanticUserError
 
 from .app_schema import APP_CONNECTOR_TYPES, LOCKFILES, AppFile
-from .connector_fields import TOOL_OPERATIONS
+from .connector_fields import TOOL_OPERATIONS, textarea_items
 from .connector_schema import CALL_TYPES, CONNECTOR_KEY_PATTERN, DEV, SECTIONS, ConnectorFile, waits_for_result
 from .core import (
     Agent,
@@ -273,6 +273,8 @@ class ProjectLoader:
         self._api_spec_warnings: List[str] = []
         # Warnings for connector: refs to keys outside connectors/ (no connector_types given)
         self._connector_tool_warnings: List[str] = []
+        # Warnings for connector files, such as watched agents that aren't in agents/
+        self._connector_warnings: List[str] = []
 
         self._api_spec_tools: Dict[str, Dict[str, Any]] = api_spec_tools or {}
         # Types of the environment's connectors by key; None checks connector: refs against connectors/ only
@@ -525,6 +527,13 @@ class ProjectLoader:
                             f"{location}{where}: agent '{name}' is a {agent.config.type.value} agent; "
                             "usage agent_tool needs an llm agent"
                         )
+                for trigger in spec["triggers"] if connector.type == "connic" else []:
+                    for name in textarea_items(trigger["settings"].get("watched_agents")):
+                        if "${" not in name and name not in agents_by_name:
+                            self._connector_warnings.append(
+                                f"{location}{where}: watched agent '{name}' of agent '{trigger['agent']}' doesn't exist "
+                                "in agents/, so it never starts the trigger"
+                            )
                 for result in spec["results"]:
                     for source_key in result["source"] or []:
                         source_connector = connectors.get(source_key)

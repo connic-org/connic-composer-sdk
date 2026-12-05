@@ -245,6 +245,11 @@ def test_dev_environments_get_the_dev_overrides_unless_environments_names_them()
         ({"type": "webhook", "mode": "outbound", "config": {"outbound_url": "https://e.com"},
           "agents": [{"name": "order-processor", "files_required": True}]},
          "agent 'order-processor': outbound connectors don't receive files"),
+        # connic never had the old shape.
+        ({"type": "connic", "connection": "ops-watch", "agents": ["order-processor"]},
+         "connic connectors don't use mode and agents; list the agents they start under triggers"),
+        ({"type": "connic", "mode": "inbound", "connection": "ops-watch"},
+         "connic connectors don't use mode and agents; list the agents they start under triggers"),
         # Both shapes in one file
         ({"type": "cron", "mode": "inbound", "config": {"schedule": "0 2 * * *"}, "triggers": ["order-processor"]},
          "the file mixes mode and agents with triggers, results and calls"),
@@ -330,7 +335,7 @@ TELEGRAM = {"type": "telegram", "connection": "support-bot"}
          "results: agent 'order-processor': topic is required"),
         ({"type": "jira", "connection": "acme-jira", "triggers": [{"agent": "order-processor", "events": ["jira:issue_created"]}]},
          "triggers: agent 'order-processor': jql is required"),
-        ({"type": "gitlab", "connection": "acme-gitlab", "results": ["order-processor"]}, "config.project is required"),
+        ({"type": "gitlab", "connection": "acme-gitlab"}, "config.project is required for triggers"),
         ({"type": "webhook", "bridge": "cluster"}, "http connectors use a bridge only to reach config.outbound_url"),
         # Values that don't match the field type
         ({"type": "websocket", "config": {"session_timeout": "soon"}}, "config.session_timeout must be a whole number"),
@@ -379,6 +384,8 @@ TELEGRAM = {"type": "telegram", "connection": "support-bot"}
          "results: agent 'order-processor': chat_id must be a numeric Telegram chat ID"),
         # The bot token moved to the Connection.
         ({**TELEGRAM, "config": {"bot_token": "${BOT_TOKEN}"}}, "config.bot_token belongs to the connection"),
+        ({"type": "connic", "connection": "ops-watch", "config": {"permissions": "runs.view"}},
+         "config.permissions belongs to the connection"),
         ({"type": "telegram", "results": ["order-processor"]}, "telegram connectors need a connection"),
     ],
 )
@@ -656,8 +663,25 @@ def test_check_config_and_check_entry_list_ignored_fields_instead_of_failing():
         ("s3", "trigger", {"event_types": "deleted"}, None, "event_types must be one of created, all"),
         ("telegram", "result", {"allowed_user_ids": "1"}, None,
          "allowed_user_ids is a trigger setting; put it under triggers"),
+        ("connic", "trigger", {}, None, {"events": "run_finished", "statuses": "failed"}),
+        ("connic", "trigger", {"events": "run_finished, judge_score_low", "watched_agents": ["order-processor"]}, None,
+         {"events": "run_finished, judge_score_low", "watched_agents": ["order-processor"], "statuses": "failed"}),
+        # Statuses and watched agents pick finished runs; left empty, they count as unset.
+        ("connic", "trigger", {"events": ["build_failed"], "statuses": []}, None, {"events": ["build_failed"], "statuses": []}),
+        ("connic", "trigger", {"events": ["build_failed"], "statuses": "completed"}, None,
+         "statuses only applies when events include run_finished"),
+        ("connic", "trigger", {"events": ["run_finished", "run_started"]}, None,
+         "unknown event 'run_started'. Use run_finished, build_failed, "),
+        ("connic", "trigger", {"statuses": "failed\npending"}, None,
+         "unknown run status 'pending'. Use completed, failed, cancelled"),
+        ("connic", "trigger", {"events": []}, None, "pick at least one event"),
+        ("connic", "trigger", {"events": {"run_finished": True}}, None, "events must be a list"),
     ],
-    ids=["defaults", "number", "condition-met", "condition-unmet", "required", "option", "other-level"],
+    ids=[
+        "defaults", "number", "condition-met", "condition-unmet", "required", "option", "other-level",
+        "connic-defaults", "connic-run-finished", "connic-without-run-finished", "connic-statuses-without-run-finished",
+        "connic-unknown-event", "connic-unknown-status", "connic-no-events", "connic-events-mapping",
+    ],
 )
 def test_check_entry_checks_the_settings_of_one_entry(connector_type, level, settings, config, expected):
     if isinstance(expected, str):
@@ -736,8 +760,10 @@ def test_old_shape_files_convert_with_a_deprecation_warning(data, expected):
             "Staging": {"agents": ["order-processor"]},
             "Production": {"agents": ["audit-logger"], "config": {"allowed_user_ids": ["123456789"]}},
         }}),
+        # Only GitLab triggers need the project.
+        ({"type": "gitlab", "connection": "acme-gitlab"}, {"mode": "outbound", "agents": ["order-processor"]}),
     ],
-    ids=["inbound", "outbound", "sync", "outbound-voice", "agents-per-environment"],
+    ids=["inbound", "outbound", "sync", "outbound-voice", "agents-per-environment", "gitlab-outbound-without-project"],
 )
 def test_old_shape_deprecation_shows_a_file_that_deploys_the_same(base, old):
     legacy = connector(**{**base, **old})
@@ -1110,3 +1136,26 @@ def test_lint_warns_about_deprecated_connector_settings(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "connectors/order-events.yaml: bridge is deprecated for kafka connectors" in output
     assert "connectors/nightly.yaml: mode and agents are deprecated" in output
+
+
+def test_lint_warns_about_watched_agents_missing_from_agents(tmp_path, capsys):
+    write_agents(tmp_path)
+    write_file(
+        tmp_path / "connectors" / "ops-watch.yaml",
+        """
+        type: connic
+        connection: ops-watch
+        triggers:
+          - audit-logger
+          - agent: order-processor
+            watched_agents: [audit-logger, audit-loger, "${WATCHED_AGENT}"]
+        """,
+    )
+
+    assert cli._run_lint(quiet=True, project_root=str(tmp_path)) is True
+    output = capsys.readouterr().out
+    assert (
+        "connectors/ops-watch.yaml: watched agent 'audit-loger' of agent 'order-processor' doesn't exist in agents/, "
+        "so it never starts the trigger" in output
+    )
+    assert "'audit-logger' of agent" not in output and "WATCHED_AGENT" not in output

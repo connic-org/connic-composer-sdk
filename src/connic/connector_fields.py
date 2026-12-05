@@ -205,7 +205,7 @@ CONFIG_FIELDS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "data_source": {"type": "text"},
     },
     "gitlab": {
-        # Old-shape outbound files had no project; ConnectorFile requires it in files of the current shape.
+        # Results reply on the item that started the run, so only triggers need the project.
         "project": {"type": "text", "required_for": ["triggers"]},
         "events": {"type": "textarea", "required": True, "default": "issues.open\nnotes.create", "level": "trigger"},
     },
@@ -251,15 +251,16 @@ CONFIG_FIELDS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "type": "textarea", "required": True, "default": "run_finished",
             "options": [
                 "run_finished", "build_failed", "deployment_succeeded", "agent_runs_failing", "judge_score_low",
-                "budget_alert_triggered", "budget_limit_triggered", "cost_anomaly_detected", "credit_exhausted",
-                "managed_model_sunset", "managed_model_redirected",
+                "budget_alert_triggered", "budget_limit_triggered", "cost_anomaly_detected", "managed_model_sunset",
+                "managed_model_redirected",
             ],
             "level": "trigger",
         },
         "statuses": {
-            "type": "textarea", "default": "failed", "options": ["completed", "failed", "cancelled"], "level": "trigger",
+            "type": "textarea", "default": "failed", "options": ["completed", "failed", "cancelled"],
+            "show_when": {"events": ["run_finished"]}, "level": "trigger",
         },
-        "watched_agents": {"type": "textarea", "level": "trigger"},
+        "watched_agents": {"type": "textarea", "show_when": {"events": ["run_finished"]}, "level": "trigger"},
     },
 }
 
@@ -668,17 +669,28 @@ def _flatten(connector_type: str, config: Dict[str, Any], ignored: Optional[List
     return values
 
 
+def textarea_items(value: Any) -> List[str]:
+    """The items of a textarea: a list, or a string with one item per line or comma. Blank items are left out."""
+    items = value.replace(",", "\n").splitlines() if isinstance(value, str) else value if isinstance(value, list) else []
+    return [str(item).strip() for item in items if str(item).strip()]
+
+
 def _condition_failure(
     field: Dict[str, Any], values: Dict[str, Any], config: Dict[str, Any], fields: Dict[str, Any],
 ) -> Optional[str]:
     """Why the field doesn't apply, or None. Conditions read ``values`` first, then the connector's ``config``;
-    ones that still hold a ${NAME} reference count as met."""
+    ones that still hold a ${NAME} reference count as met. A condition on a textarea is met when one of its items is
+    expected."""
     for key, expected in (field.get("show_when") or {}).items():
         actual = values[key] if key in values else config.get(key, fields[key].get("default"))
+        label = f"config.{key}" if _level(fields[key]) == "connector" else key
+        if fields[key]["type"] == "textarea":
+            if _has_variable(actual) or set(textarea_items(actual)) & set(expected):
+                continue
+            return f"only applies when {label} include {' or '.join(expected)}"
         if _has_variable(actual) or actual in expected:
             continue
         allowed = (str(item).lower() if isinstance(item, bool) else item for item in expected)
-        label = f"config.{key}" if _level(fields[key]) == "connector" else key
         return f"only applies when {label} is {' or '.join(allowed)}"
     return None
 
@@ -689,7 +701,11 @@ def _is_cron(value: str) -> bool:
     return value in _CRON_MACROS if value.startswith("@") else len(value.split()) == 5
 
 
-def _value(label: str, field: Dict[str, Any], value: Any) -> Any:
+# How messages name one item of a textarea with options.
+_OPTION_ITEMS = {"events": "event", "statuses": "run status"}
+
+
+def _value(name: str, label: str, field: Dict[str, Any], value: Any) -> Any:
     kind = field["type"]
     if kind == "number":
         if isinstance(value, str) and _INTEGER.fullmatch(value.strip()):
@@ -711,8 +727,19 @@ def _value(label: str, field: Dict[str, Any], value: Any) -> Any:
             for index, item in enumerate(value):
                 if not isinstance(item, str):
                     raise ValueError(f"{label}[{index}] must be a string; put it in quotes")
+        elif "options" in field and not isinstance(value, str):
+            raise ValueError(f"{label} must be a list")
         elif not isinstance(value, (str, dict)):
             raise ValueError(f"{label} must be a string, a list or a mapping")
+        if "options" in field:
+            item_name = _OPTION_ITEMS.get(name, name)
+            items = textarea_items(value)
+            for item in items:
+                if "${" not in item and item not in field["options"]:
+                    raise ValueError(f"unknown {item_name} '{item}'. Use {', '.join(field['options'])}")
+            # Left empty, an optional field takes its default.
+            if not items and (value or field.get("required")):
+                raise ValueError(f"pick at least one {item_name}")
     elif field.get("accepts_integer") and type(value) is int:
         value = str(value)
     elif not isinstance(value, str):
@@ -750,12 +777,15 @@ def _check_fields(
             del values[name]
             continue
         if failure:
+            # An empty value counts as unset.
+            if value in ("", []):
+                continue
             raise ValueError(f"{label} {failure}")
         if field.get("sensitive") and not resolved:
             if not (isinstance(value, str) and _VARIABLE.fullmatch(value)):
                 raise ValueError(f"{label} is a secret; reference a variable such as ${{{name.upper()}}} instead")
         elif resolved or not (isinstance(value, str) and _has_variable(value)):
-            values[name] = _value(label, field, value)
+            values[name] = _value(name, label, field, value)
 
     for name, field in fields.items():
         if _level(field) != level or name in values or _condition_failure(field, values, config, fields):

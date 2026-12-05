@@ -1481,6 +1481,9 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
             _warn(f"connectors/{key}.yaml: {first}")
             for line in rest:
                 _info(line)
+    for warning in loader._connector_warnings:
+        _warn(warning)
+    loader._connector_warnings.clear()
     if not quiet:
         if connectors:
             _ok(f"{len(connectors)} connector(s) loaded")

@@ -113,6 +113,20 @@ def test_files_whose_agents_use_them_as_tools_stay_unchanged_with_a_note(tmp_pat
     assert any(note.startswith("agents/order-processor.yaml: ") and expected in note for note in report.notes)
 
 
+def test_connic_files_with_mode_and_agents_are_left_for_lint_to_reject(tmp_path):
+    write_agent(tmp_path, "order-processor")
+    write_file(
+        tmp_path / "connectors" / "ops-watch.yaml",
+        "type: connic\nmode: inbound\nconnection: ops-watch\nagents:\n  - order-processor\n",
+    )
+    before = (tmp_path / "connectors" / "ops-watch.yaml").read_text()
+
+    report = fix_deprecations(str(tmp_path))
+
+    assert (report.changed, report.notes) == ([], [])
+    assert (tmp_path / "connectors" / "ops-watch.yaml").read_text() == before
+
+
 def test_voice_files_on_the_same_number_are_named_for_merging(tmp_path):
     write_file(
         tmp_path / "agents" / "phone-agent.yaml",
