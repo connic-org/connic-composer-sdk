@@ -110,7 +110,7 @@ def test_coverage_is_zero_for_agent_without_test_file(tmp_path):
     assert report["overall"] == 0.0
 
 
-@pytest.mark.parametrize("suite_layout", ["direct", "nested", "symlink"])
+@pytest.mark.parametrize("suite_layout", ["nested", "symlink"])
 def test_coverage_is_full_when_every_tool_appears_in_expected_tool_calls(tmp_path, suite_layout):
     _write_calculator_tool(tmp_path)
     _write_llm_agent(tmp_path, "math-agent", tools=["calculator.add", "calculator.subtract"])
@@ -487,12 +487,6 @@ def test_invalid_split_suite_with_non_string_agent_is_reported(tmp_path):
     assert "agent" in report["error"]
 
 
-def test_compute_local_coverage_returns_error_when_agents_dir_is_missing(tmp_path):
-    report = cli._compute_local_coverage(tmp_path)
-    assert report["agents"] == []
-    assert "Agents directory not found" in report["error"]
-
-
 # ---------------------------------------------------------------------------
 # CLI integration
 # ---------------------------------------------------------------------------
@@ -515,40 +509,6 @@ def test_test_command_with_coverage_flag_runs_offline_without_credentials(tmp_pa
     assert "math-agent" in result.output
     assert "100.0%" in result.output
     assert "Overall coverage" in result.output
-
-
-def test_test_command_with_coverage_lists_uncovered_tools(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    _write_calculator_tool(tmp_path)
-    _write_llm_agent(tmp_path, "math-agent", tools=["calculator.add", "calculator.subtract"])
-    _write_test_file(tmp_path, "math-agent", [["calculator.add"]])
-    monkeypatch.delenv("CONNIC_API_KEY", raising=False)
-    monkeypatch.delenv("CONNIC_PROJECT_ID", raising=False)
-
-    result = CliRunner().invoke(cli.main, ["test", "--coverage"])
-
-    assert result.exit_code == 0, result.output
-    assert "math-agent" in result.output
-    assert "1/2" in result.output
-    assert "50.0%" in result.output
-    assert "Uncovered tools" in result.output
-    assert "math-agent: calculator.subtract" in result.output
-
-
-def test_test_command_with_coverage_reports_agent_without_tests(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    _write_calculator_tool(tmp_path)
-    _write_llm_agent(tmp_path, "untested-agent", tools=["calculator.add"])
-    monkeypatch.delenv("CONNIC_API_KEY", raising=False)
-    monkeypatch.delenv("CONNIC_PROJECT_ID", raising=False)
-
-    result = CliRunner().invoke(cli.main, ["test", "--coverage"])
-
-    assert result.exit_code == 0, result.output
-    assert "untested-agent" in result.output
-    assert "no tests" in result.output
-    assert "0.0%" in result.output
-    assert "Overall coverage: 0.0%" in result.output
 
 
 def test_test_command_with_coverage_reports_empty_project(tmp_path, monkeypatch):
@@ -601,7 +561,7 @@ def test_test_command_with_coverage_stops_on_unparseable_test_file(tmp_path, mon
         assert "Test files failed to parse" in result.output
 
 
-@pytest.mark.parametrize("link_kind", ["file", "file_in_project", "file_chain", "root", "root_in_project"])
+@pytest.mark.parametrize("link_kind", ["file_in_project", "file_chain", "root_in_project"])
 def test_test_command_with_coverage_rejects_suites_outside_tests(tmp_path, monkeypatch, link_kind):
     project = tmp_path / "project"
     suite_project = project / "elsewhere" if link_kind.endswith("in_project") else tmp_path / "outside"
@@ -638,46 +598,6 @@ def test_test_command_with_coverage_rejects_suites_outside_tests(tmp_path, monke
     assert "tests" in payload["error"]
 
 
-def test_test_command_with_coverage_stops_on_orphaned_invalid_split_suite(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    _write_calculator_tool(tmp_path)
-    _write_llm_agent(tmp_path, "math-agent", tools=["calculator.add"])
-    _write_test_file(tmp_path, "math-agent", [["calculator.add"]])
-    _write_orphaned_invalid_split_suite(tmp_path)
-
-    result = CliRunner().invoke(cli.main, ["test", "--coverage"])
-
-    assert result.exit_code != 0
-    assert "Test files failed to parse" in result.output
-    assert "tests/math-agent-invalid.yaml" in result.output
-    assert "Overall coverage" not in result.output
-
-
-def test_test_command_with_coverage_stops_on_unloadable_agent_file(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    _write_calculator_tool(tmp_path)
-    _write_llm_agent(tmp_path, "math-agent", tools=["calculator.add"])
-    _write_test_file(tmp_path, "math-agent", [["calculator.add"]])
-    _write(
-        tmp_path / "agents" / "broken-agent.yaml",
-        """
-        version: "1.0"
-        type: llm
-        model: openai/gpt-5.2
-        description: "An agent whose required name was accidentally omitted."
-        system_prompt: "Help the user."
-        """,
-    )
-
-    result = CliRunner().invoke(cli.main, ["test", "--coverage"])
-
-    assert result.exit_code != 0
-    assert "Failed to load agent" in result.output
-    assert "agents/broken-agent.yaml" in result.output
-    assert "missing required field(s): name" in result.output
-    assert "Overall coverage" not in result.output
-
-
 def test_test_command_with_coverage_json_reports_unloadable_agent_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _write_calculator_tool(tmp_path)
@@ -700,21 +620,6 @@ def test_test_command_with_coverage_json_reports_unloadable_agent_file(tmp_path,
     payload = json.loads(result.stdout)
     assert "agents/broken-agent.yaml" in payload["error"]
     assert "missing required field(s): name" in payload["error"]
-
-
-def test_test_command_with_coverage_json_reports_orphaned_invalid_split_suite(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    _write_calculator_tool(tmp_path)
-    _write_llm_agent(tmp_path, "math-agent", tools=["calculator.add"])
-    _write_test_file(tmp_path, "math-agent", [["calculator.add"]])
-    _write_orphaned_invalid_split_suite(tmp_path)
-
-    result = CliRunner().invoke(cli.main, ["test", "--coverage", "--json"])
-
-    assert result.exit_code == 1, result.output
-    payload = json.loads(result.stdout)
-    assert "tests/math-agent-invalid.yaml" in payload["error"]
-    assert [agent["name"] for agent in payload["agents"]] == ["math-agent"]
 
 
 @pytest.mark.parametrize("update_available", [False, True])

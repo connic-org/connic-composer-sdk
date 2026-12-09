@@ -230,7 +230,7 @@ The agent can type into the focused field, hold and release keys, double-click, 
 
 ### Connectors
 
-A connector connects agents to one target in another system, such as a Telegram bot, a mailbox, a Kafka topic, or a webhook endpoint. Declare it in `connectors/<key>.yaml`: the file name is the connector's key, and deploys create, update, and retire it. See [Connectors in code](https://connic.co/docs/v1/connectors/in-code).
+A connector links agents to a target such as a Telegram bot, mailbox, Kafka topic, or webhook endpoint. The `connic` connector targets the agent's own environment. Declare a connector in `connectors/<key>.yaml`. Its file name is its key, and deploys create, update, and retire it. See [Connectors in code](https://connic.co/docs/v1/connectors/in-code).
 
 ```yaml
 # connectors/support-bot.yaml
@@ -260,7 +260,7 @@ async def after(response, context):
     return response
 ```
 
-Files with `mode:` and `agents:` still deploy until April 30, 2027; `connic lint` prints the `triggers`, `results`, and `calls` that replace them.
+For a connic connector, list the agents it starts under `triggers`. For other types, files with `mode:` and `agents:` deploy until April 30, 2027. `connic lint` prints the `triggers`, `results`, and `calls` that replace them.
 
 ### Human Input and Approvals
 

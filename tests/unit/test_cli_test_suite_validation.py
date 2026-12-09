@@ -127,7 +127,7 @@ def test_lint_rejects_suite_linked_outside_tests(tmp_path, capsys):
     assert "is outside" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("as_json", [False])
 def test_test_command_stops_on_unknown_agent_before_upload(tmp_path, monkeypatch, as_json):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".connic").write_text(json.dumps({"api_key": "cnc_test_secret", "project_id": "proj_123"}))

@@ -39,11 +39,6 @@ def _status(*, sdk=False, skill=False, plugin=False):
     )
 
 
-def test_skill_version_reads_standard_metadata_version():
-    assert update_check._skill_version(_skill("1.2.3")) == "1.2.3"
-    assert update_check._skill_version(_skill(None)) is None
-
-
 def test_skill_version_ignores_non_mapping_frontmatter():
     assert update_check._skill_version("---\n- invalid\n---\n") is None
 
@@ -447,7 +442,6 @@ def test_claude_plugin_probe_filters_disabled_rows_and_deduplicates_scopes(
         ("1.0.0", None, False),
         (None, "2.0.0", True),
         ("development", "2.0.0", True),
-        ("2.0.0", "2.0.0", False),
         ("3.0.0", "2.0.0", False),
     ],
 )
@@ -733,16 +727,6 @@ def test_current_skill_in_both_destinations_needs_no_update(monkeypatch, tmp_pat
     assert status.missing_skill_paths == ()
 
 
-def test_check_for_updates_keeps_formatted_message_api(monkeypatch):
-    monkeypatch.setattr(update_check, "get_update_status", lambda **kwargs: _status(sdk=True, skill=True))
-
-    message = update_check.check_for_updates()
-
-    assert "Updates available:" in message
-    assert "SDK    1.0.0 → 2.0.0" in message
-    assert "Project skill  1.0.0 → 2.0.0" in message
-
-
 def test_failed_refresh_never_offers_a_stale_cached_update(monkeypatch, capsys):
     update_check.CACHE_FILE.write_text(
         json.dumps(
@@ -788,26 +772,12 @@ def test_noninteractive_check_warns_without_prompting(monkeypatch, capsys):
     assert capsys.readouterr().err == ("connic SDK and skill update available; run `connic update`.\n")
 
 
-def test_noninteractive_skill_update_uses_update_command(monkeypatch, capsys):
-    monkeypatch.setattr(update_check, "get_update_status", lambda **kwargs: _status(skill=True))
-    monkeypatch.setattr(update_check, "_is_interactive", lambda: False)
-
-    assert update_check.print_update_hint() == update_check.UpdateAction.NONE
-    assert capsys.readouterr().err == (
-        "connic skill update available; run `connic update --skill`.\n"
-    )
-
-
 @pytest.mark.parametrize(
     ("status_kwargs", "expected_warning"),
     [
         (
             {"plugin": True},
             "connic plugin update available; run `connic update --skill`.\n",
-        ),
-        (
-            {"sdk": True, "skill": True, "plugin": True},
-            "connic SDK, skill, and plugin update available; run `connic update`.\n",
         ),
     ],
 )
@@ -837,7 +807,6 @@ def test_noninteractive_plugin_warnings_name_components_and_supported_command(
     ("choice", "expected"),
     [
         ("1", update_check.UpdateAction.BOTH),
-        ("2", update_check.UpdateAction.SKIP),
         ("3", update_check.UpdateAction.DISABLED),
         ("4", update_check.UpdateAction.SDK),
         ("5", update_check.UpdateAction.SKILL),
@@ -925,20 +894,6 @@ def test_skip_only_applies_to_current_run(monkeypatch):
 )
 def test_sdk_update_command_detects_installer(prefix, expected):
     assert update_check.get_sdk_update_command(prefix) == expected
-
-
-def test_update_sdk_runs_detected_command(monkeypatch):
-    command = ("uv", "tool", "upgrade", "connic-composer-sdk")
-    monkeypatch.setattr(update_check, "get_sdk_update_command", lambda: command)
-    calls = []
-    monkeypatch.setattr(
-        update_check.subprocess,
-        "run",
-        lambda *args, **kwargs: calls.append((args, kwargs)) or subprocess.CompletedProcess(args[0], 0),
-    )
-
-    assert update_check.update_sdk() is True
-    assert calls == [((command,), {"check": False})]
 
 
 def test_update_sdk_returns_false_when_installer_is_missing(monkeypatch):

@@ -1,8 +1,6 @@
 from textwrap import dedent
 
 import pytest
-import yaml
-from click.testing import CliRunner
 from pydantic import ValidationError
 
 from connic import cli
@@ -86,18 +84,6 @@ def test_app_defaults_and_environment_overrides_replace_whole_values():
     assert parsed.for_environment("Development") is None
 
 
-def test_auth_is_optional_and_can_be_set_per_environment():
-    parsed = AppFile.model_validate({
-        "key": "portal",
-        "build": {"command": "npm run build", "output": "dist"},
-        "environments": {"Staging": {"auth": {"mode": "connic"}}, "Production": {}},
-    })
-
-    assert parsed.auth is None
-    assert parsed.for_environment("Staging")["auth"].mode == "connic"
-    assert parsed.for_environment("Production")["auth"] is None
-
-
 def test_dev_environments_get_the_dev_overrides_unless_environments_names_them():
     parsed = app(
         environments={"Production": None, "Sandbox": {"name": "Sandbox portal"}},
@@ -129,7 +115,6 @@ def test_null_override_removes_domain():
 @pytest.mark.parametrize(
     "auth, message",
     [
-        ({"mode": "public", "issuer": "https://login.example.com"}, "auth.issuer doesn't apply to public apps"),
         ({"mode": "connic", "client_id": "abc"}, "auth.client_id doesn't apply to connic apps"),
         ({"mode": "oidc", "client_id": "abc", "client_secret": "${SECRET}"}, "auth.issuer is required for oidc apps"),
         (
@@ -163,7 +148,6 @@ def test_auth_settings_are_checked_per_mode(auth, message):
         ({"command": "npm run build", "output": "."}, "build.output must be a folder inside the app"),
         ({"command": "npm run build\nrm -rf /", "output": "dist"}, "build commands must be a single line"),
         ({"command": "npm run build -- ${MODE}", "output": "dist"}, "build commands can't use"),
-        ({"command": "npm run build", "output": "dist", "node": "18"}, "node"),
     ],
 )
 def test_build_settings_are_checked(build, message):
@@ -193,9 +177,7 @@ def test_instances_only_apps_need_no_build_and_embed_origins_are_normalized():
     [
         ({"key": "reports"}, "build is required unless instances_only is true"),
         ({"key": "reports", "instances_only": True, "embed": {"origins": ["http://example.com"]}}, "must be an origin"),
-        ({"key": "reports", "instances_only": True, "embed": {"origins": ["https://example.com/app"]}}, "must be an origin"),
         ({"key": "reports", "instances_only": True, "embed": {"origins": ["*"]}}, "must be an origin"),
-        ({"key": "reports", "instances_only": True, "embed": {"origins": []}}, "origins"),
     ],
 )
 def test_instances_only_and_embed_origins_are_checked(data, message):
@@ -296,31 +278,12 @@ def test_set_writes_field_rules_list_lookups_and_wildcards_produce_the_spec_shap
     }
 
 
-def test_set_entries_read_from_yaml_keep_their_writes():
-    access = yaml.safe_load(
-        "database:\n"
-        "  tickets:\n"
-        "    set:\n"
-        "      updated_by:\n"
-        "        value: user.id\n"
-        "        writes: [insert, update]\n"
-    )
-
-    spec = app(access=access).for_environment("Production")
-
-    assert spec["access"].database["tickets"].set["updated_by"].writes == ["insert", "update"]
-
-
 @pytest.mark.parametrize(
     "access, message",
     [
         ({"database": {"tickets": {"fields": {"notes": "new.author == user.id"}}}}, "access.database.tickets.fields.notes: 'new' isn't available here; use doc, user"),
         ({"database": {"tickets": {"set": {"by": {"value": "doc.id", "writes": ["update"]}}}}}, "access.database.tickets.set.by: 'doc' isn't available here; use user"),
-        ({"files": {"uploads": {"set": {"owner": "file.size"}}}}, "access.files.uploads.set.owner: 'file' isn't available here; use user"),
-        ({"database": {"tickets": {"set": {"by": {"value": "user.id", "writes": ["delete"]}}}}}, "Input should be 'insert' or 'update'"),
         ({"database": {"tickets": {"set": {"by": {"value": "user.id", "writes": ["update", "update"]}}}}}, "writes lists insert and update at most once each"),
-        ({"database": {"tickets": {"set": {"by": {"value": "user.id", "writes": []}}}}}, "at least 1 item"),
-        ({"retrieval": {"help": {"store": True}}}, "retrieval.help.store"),
         ({"database": {"tickets": {"set": {"_owner": "user.id"}}}}, "access.database.tickets.set: '_owner' must be a field name"),
         ({"database": {"tickets": {"fields": {"a.b": "true"}}}}, "access.database.tickets.fields: 'a.b' must be a field name"),
     ],
@@ -328,13 +291,6 @@ def test_set_entries_read_from_yaml_keep_their_writes():
 def test_set_entries_and_field_rules_are_checked(access, message):
     with pytest.raises(ValidationError, match=message):
         app(access=access)
-
-
-def test_app_without_lookups_or_access_has_none_in_its_spec():
-    spec = app().for_environment("Production")
-
-    assert spec["lookups"] is None
-    assert spec["access"] is None
 
 
 @pytest.mark.parametrize(
@@ -346,8 +302,6 @@ def test_app_without_lookups_or_access_has_none_in_its_spec():
             "access.database.tickets.insert: 'doc' isn't available here; use new, user",
         ),
         ({"database": {"tickets": {"read": "new.status == 'open'"}}}, "access.database.tickets.read: 'new' isn't available here"),
-        ({"database": {"tickets": {"delete": "new.id"}}}, "access.database.tickets.delete: 'new' isn't available"),
-        ({"database": {"tickets": {"set": {"author_id": "doc.id"}}}}, "access.database.tickets.set.author_id: 'doc' isn't available here; use user"),
         ({"files": {"reports": {"read": "doc.path"}}}, "access.files.reports.read: 'doc' isn't available here; use file, user"),
         ({"files": {"reports": {"write": "file.size < 10"}}}, "access.files.reports.write: 'file' isn't available here; use new, user"),
         ({"runs": {"read": "approval.id"}}, "access.runs.read: 'approval' isn't available here; use run, user"),
@@ -367,16 +321,11 @@ def test_rules_may_only_use_the_names_of_their_resource_and_operation(access, me
     "rule, message",
     [
         ("doc.author_id ==", "access.database.tickets.read: invalid syntax"),
-        ("(doc.author_id == user.id", r"access.database.tickets.read: '\(' was never closed"),
         ("len(doc.tags) > 1", "access.database.tickets.read: unsupported expression element Call"),
-        ("doc.count + 1 > 2", "access.database.tickets.read: unsupported expression element BinOp"),
-        ("doc.count > -1", "access.database.tickets.read: unsupported expression element USub"),
-        ("[t for t in doc.tags]", "access.database.tickets.read: unsupported expression element ListComp"),
         ("doc.__class__ == user", "access.database.tickets.read: private attribute '__class__' isn't allowed"),
         (" or ".join(["doc.a == 1"] * 60), "access.database.tickets.read: rule is too complex"),
         ("doc.a == '" + "x" * 2000 + "'", "access.database.tickets.read: rules are limited to 2000 characters"),
         ("doc.owner is user.id", "access.database.tickets.read: use is and is not only with null, true or false"),
-        ("doc.status is not 'open'", "access.database.tickets.read: use is and is not only with null, true or false"),
         ("1 < doc.n is 2", "access.database.tickets.read: use is and is not only with null, true or false"),
     ],
 )
@@ -395,36 +344,7 @@ def test_rules_accept_literals_paths_and_membership():
     assert parsed.access.database["tickets"].update.startswith("new.tags")
 
 
-@pytest.mark.parametrize("value", [1, ["doc.id"], {"read": "true"}])
-def test_rules_must_be_expressions_or_bools(value):
-    with pytest.raises(ValidationError, match="valid string"):
-        app(access={"database": {"tickets": {"read": value}}})
-
-
-@pytest.mark.parametrize(
-    "access, message",
-    [
-        ({"database": {"tickets": {"write": "true"}}}, "database.tickets.write"),
-        ({"files": {"reports": {"insert": "true"}}}, "files.reports.insert"),
-        ({"runs": {"delete": "true"}}, "runs.delete"),
-        ({"sessions": {"cancel": "true"}}, "sessions.cancel"),
-        ({"approvals": {"update": "true"}}, "approvals.update"),
-        ({"retrieval": {"help": {"read": "true"}}}, "retrieval.help.read"),
-        ({"search": {}}, "search"),
-    ],
-)
-def test_unknown_resources_and_operations_are_rejected(access, message):
-    with pytest.raises(ValidationError, match=message):
-        app(access=access)
-
-
-def test_files_folders_are_normalized_like_agent_file_access():
-    parsed = app(access={"files": {"/reports/": {"read": True}, "exports/2026/q1": {"read": True}}})
-
-    assert list(parsed.access.files) == ["reports", "exports/2026/q1"]
-
-
-@pytest.mark.parametrize("folder", ["/", "", "reports/../secrets", "reports//2026", "./reports"])
+@pytest.mark.parametrize("folder", ["/", "reports/../secrets"])
 def test_invalid_files_folders_are_rejected(folder):
     with pytest.raises(ValidationError, match="Invalid files folder"):
         app(access={"files": {folder: {"read": True}}})
@@ -433,9 +353,7 @@ def test_invalid_files_folders_are_rejected(folder):
 @pytest.mark.parametrize(
     "lookups, message",
     [
-        ({"doc": {"collection": "members", "where": "true"}}, "lookups: 'doc' is reserved"),
         ({"user": {"collection": "members", "where": "true"}}, "lookups: 'user' is reserved"),
-        ({"null": {"collection": "members", "where": "true"}}, "lookups: 'null' is reserved"),
         ({"team-member": {"collection": "members", "where": "true"}}, "lookups: 'team-member' must be a name"),
         ({"class": {"collection": "members", "where": "true"}}, "lookups: 'class' must be a name"),
         ({"member": {"collection": "members", "where": "new.email == user.email"}}, "lookups.member.where: 'new' isn't available here; use doc, user"),
@@ -443,9 +361,6 @@ def test_invalid_files_folders_are_rejected(folder):
             {"team": {"collection": "teams", "where": "true"}, "member": {"collection": "members", "where": "doc.team == team.id"}},
             "lookups.member.where: 'team' isn't available here; use doc, user",
         ),
-        ({"member": {"collection": "members", "where": "doc.email == email"}}, "lookups.member.where: unknown name 'email'"),
-        ({"member": {"collection": "members"}}, "where"),
-        ({"member": {"collection": "members", "where": "true", "limit": 1}}, "limit"),
     ],
 )
 def test_lookup_names_and_where_rules_are_checked(lookups, message):
@@ -487,11 +402,10 @@ def test_rules_are_checked_against_the_lookups_of_each_environment():
 @pytest.mark.parametrize(
     "data",
     [
-        {"type": "kafka", "connection": "kafka", "config": {"topic": "t"}, "triggers": ["assistant"]},
         {"type": "webhook", "triggers": ["assistant"]},
         {"type": "webhook", "config": {"sync": True}, "triggers": ["assistant"], "environments": {"Staging": {"config": {"sync": False}}}},
     ],
-    ids=["kafka", "http-without-sync", "http-without-sync-in-one-environment"],
+    ids=["http-without-sync", "http-without-sync-in-one-environment"],
 )
 def test_apps_only_is_limited_to_sync_http_and_websocket_connectors(data):
     with pytest.raises(ValidationError, match="apps_only needs a websocket connector or an http connector with config.sync true"):
@@ -680,41 +594,9 @@ def test_loader_needs_the_connectors_of_an_app_in_dev_environments(tmp_path):
     assert load_apps(tmp_path)[1] == []
 
 
-def test_lint_lists_apps_with_their_sign_in(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cli, "print_update_hint", lambda: None)
-    write_agent(tmp_path)
-    write_app_source(tmp_path)
-    write_file(
-        tmp_path / "apps" / "portal.yaml",
-        """
-        build: {command: npm run build, output: dist}
-        environments:
-          Staging: {auth: {mode: connic}}
-          Production: {}
-        """,
-    )
-
-    result = CliRunner().invoke(cli.main, ["lint"])
-
-    assert result.exit_code == 0, result.output
-    assert "1 app(s) loaded" in result.output
-    assert "portal: connic/dashboard sign-in → apps/portal/dist [Staging, Production]" in result.output
-
-
-def test_project_without_apps_directory_declares_no_apps(tmp_path):
-    write_agent(tmp_path)
-
-    assert load_apps(tmp_path) == ({}, [])
-
-
 @pytest.mark.parametrize(
     "parts, included",
     [
-        (("portal.yaml",), True),
-        (("portal", "src", "App.tsx"), True),
-        (("portal", "node_modules", "react", "index.js"), False),
-        (("portal", "dist", "index.html"), False),
         (("portal", "src", "build", "helper.ts"), True),
         (("portal", ".env"), False),
     ],

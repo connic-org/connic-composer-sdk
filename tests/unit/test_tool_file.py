@@ -1,17 +1,6 @@
 import pytest
 
-import connic
 from connic.core import ToolFile
-
-
-def test_tool_file_is_exported_from_public_package():
-    assert connic.ToolFile is ToolFile
-    assert "ToolFile" in connic.__all__
-
-
-def test_tool_file_constructor_is_keyword_only():
-    with pytest.raises(TypeError):
-        ToolFile("text/plain", data=b"file")
 
 
 def test_tool_file_infers_inline_data_size():

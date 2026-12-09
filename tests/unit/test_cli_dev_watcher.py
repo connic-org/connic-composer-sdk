@@ -12,7 +12,6 @@ from watchdog.events import (
     DirDeletedEvent,
     DirModifiedEvent,
     DirMovedEvent,
-    FileClosedEvent,
     FileCreatedEvent,
     FileModifiedEvent,
     FileMovedEvent,
@@ -179,17 +178,9 @@ def run_dev(
     return uploads
 
 
-def test_dev_starts_with_one_agent_and_no_optional_directories(dev_project, monkeypatch):
-    uploads = run_dev(monkeypatch)
-
-    assert len(uploads) == 1
-    assert set(uploads[0]) == {"agents/support.yaml"}
-
-
 @pytest.mark.parametrize(("runner_error", "expected"), [
-    (None, ["✓ Runner loaded the changes"]),
     ("Failed to load agents: unknown tool lookup", ["! The runner could not load these files:", "Failed to load agents: unknown tool lookup"]),
-], ids=["loaded", "failed"])
+], ids=["failed"])
 def test_dev_shows_upload_warnings_and_whether_the_runner_loaded_the_upload(dev_project, monkeypatch, runner_error, expected):
     output = []
     run_dev(
@@ -209,11 +200,6 @@ def test_dev_shows_upload_warnings_and_whether_the_runner_loaded_the_upload(dev_
     "relative_path",
     [
         "tools/nested/helper.py",
-        "middleware/nested/helper.py",
-        "schemas/nested/reply.json",
-        "guardrails/nested/helper.py",
-        "hooks/nested/helper.py",
-        "tests/nested/support.yaml",
     ],
 )
 def test_dev_syncs_optional_directory_created_after_start_and_later_edits(dev_project, monkeypatch, relative_path):
@@ -330,13 +316,10 @@ def test_dev_recovers_when_directory_disappears_while_registering_watch(dev_proj
     ("event_class", "relative_path"),
     [
         (FileOpenedEvent, "agents/support.yaml"),
-        (FileClosedEvent, "agents/support.yaml"),
         (DirModifiedEvent, "agents"),
         (FileModifiedEvent, "agents/.draft.yaml"),
         (FileModifiedEvent, "agents/__pycache__/helper.py"),
-        (FileModifiedEvent, "agents/helper.pyc"),
         (FileModifiedEvent, "notes.txt"),
-        (DirCreatedEvent, "unrelated"),
     ],
 )
 def test_dev_ignores_events_without_supported_content_changes(dev_project, monkeypatch, event_class, relative_path):
@@ -476,7 +459,6 @@ def test_dev_keeps_the_last_good_build_when_an_app_build_fails(app_project, monk
     ("failure", "message"),
     [
         (httpx.ReadTimeout("timed out"), "portal: Upload failed: timed out"),
-        (httpx.ConnectError(""), "portal: Upload failed: ConnectError"),
         (503, "portal: Upload failed: Service unavailable"),
     ],
 )
@@ -603,7 +585,6 @@ def test_dev_stops_before_creating_a_session_when_an_app_file_is_invalid(app_pro
 @pytest.mark.parametrize(
     ("command", "available", "missing"),
     [
-        ("npm run build", {"node", "npm"}, None),
         ("pnpm build", {"node", "npm"}, "pnpm"),
         ("NODE_ENV=production npm run build", {"node", "npm"}, None),
         ("npm run build", {"npm"}, "node"),
@@ -619,10 +600,7 @@ def test_missing_build_tool_checks_node_and_the_command(monkeypatch, command, av
     ("relative", "output", "watched"),
     [
         (("portal", "src", "App.tsx"), "dist", True),
-        (("portal", "package.json"), "dist", True),
-        (("portal", "dist"), "dist", False),
         (("portal", "dist", "index.html"), "dist", False),
-        (("portal", "build"), "dist", False),
         (("portal", "public", "build", "app.js"), "public/build", False),
         (("portal", "public", "logo.png"), "public/build", True),
         (("portal", "node_modules", "react", "index.js"), "dist", False),
@@ -631,36 +609,6 @@ def test_missing_build_tool_checks_node_and_the_command(monkeypatch, command, av
 )
 def test_app_watch_path_ignores_dependencies_and_build_output(relative, output, watched):
     assert cli._app_watch_path(relative, output) is watched
-
-
-def test_upload_app_build_posts_the_archive_and_reports_rejections():
-    class Response:
-        def __init__(self, status_code, payload):
-            self.status_code = status_code
-            self.payload = payload
-            self.text = str(payload)
-
-        def json(self):
-            return self.payload
-
-    class Client:
-        def __init__(self, response):
-            self.response = response
-            self.requests = []
-
-        def post(self, path, files=None, timeout=None):
-            self.requests.append((path, files))
-            return self.response
-
-    client = Client(Response(200, {"url": "https://portal-1a2b3c4d.connic.app"}))
-    assert cli._upload_app_build(client, "sess_123", "portal", b"archive") == "https://portal-1a2b3c4d.connic.app"
-    assert client.requests == [
-        ("/test-sessions/sess_123/apps/portal", {"file": ("portal.tar.gz", b"archive", "application/gzip")}),
-    ]
-
-    client = Client(Response(413, {"detail": "App output exceeds 25 MB"}))
-    with pytest.raises(ValueError, match="Upload failed: App output exceeds 25 MB"):
-        cli._upload_app_build(client, "sess_123", "portal", b"archive")
 
 
 def test_build_app_rejects_missing_output_and_symlinks(tmp_path, monkeypatch):

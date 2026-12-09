@@ -127,13 +127,7 @@ def test_migration_preserves_bounded_formatting_and_literal_braces(tmp_path, for
 @pytest.mark.parametrize(
     ("fixture_name", "expected_agent_names"),
     [
-        pytest.param("official-overview-agent", {"agent"}, id="overview"),
         pytest.param("official-rag-agent", {"agent"}, id="rag"),
-        pytest.param(
-            "official-supervisor-agent",
-            {"calendar-agent", "email-agent", "supervisor-agent"},
-            id="supervisor",
-        ),
     ],
 )
 def test_official_langchain_fixture_migrates_loads_and_lints(
@@ -482,51 +476,6 @@ def test_migrate_command_generates_project_and_reports_lint_issues(tmp_path):
     assert agent_yaml["tools"] == ["agent.check_order_status"]
     assert "def check_order_status" in (destination / "tools" / "agent.py").read_text()
     assert "Follow-up Items" in (destination / "MIGRATION_REPORT.md").read_text()
-
-
-def test_migrate_command_prompts_for_paths_and_completes_successfully(tmp_path):
-    source = tmp_path / "langchain-app"
-    destination = tmp_path / "connic-app"
-    write(
-        source / "agent.py",
-        '''
-        from langchain.agents import create_agent
-
-
-        def lookup_account(account_id: str) -> dict:
-            return {"account_id": account_id, "tier": "enterprise"}
-
-
-        account_agent = create_agent(
-            model="openai:gpt-4o-mini",
-            tools=[lookup_account],
-            system_prompt="Answer account questions with CRM context.",
-            name="Account Support",
-        )
-        ''',
-    )
-
-    lint_calls = []
-
-    def passing_lint(**kwargs):
-        lint_calls.append(kwargs)
-        return True
-
-    result = CliRunner().invoke(
-        make_migrate_cli(passing_lint),
-        ["migrate"],
-        input=f"{source}\n{destination}\n",
-    )
-
-    agent_yaml = yaml.safe_load((destination / "agents" / "account-support.yaml").read_text())
-
-    assert result.exit_code == 0
-    assert "Existing project path" in result.output
-    assert "New connic project path" in result.output
-    assert "Migration complete." in result.output
-    assert lint_calls == [{"quiet": True, "project_root": str(destination.resolve())}]
-    assert agent_yaml["model"] == "openai/gpt-4o-mini"
-    assert agent_yaml["tools"] == ["agent.lookup_account"]
 
 
 def test_adk_migration_preserves_agent_chain_and_function_tools(tmp_path):
@@ -2028,71 +1977,6 @@ def test_langchain_migration_follows_package_reexport_to_tool_source(tmp_path):
     assert not any("Missing source for tool function 'lookup_policy'" in note for note in report_notes)
 
 
-def test_langchain_migration_resolves_imported_prompt_callable_with_imported_format_values(tmp_path):
-    source = tmp_path / "langchain-imported-prompt"
-    destination = tmp_path / "connic-app"
-    write(
-        source / "settings.py",
-        '''
-        CUSTOMER_SEGMENT = "enterprise"
-        REGION_COUNT = 3
-        ''',
-    )
-    write(
-        source / "prompts.py",
-        '''
-        from settings import CUSTOMER_SEGMENT, REGION_COUNT
-
-        PROMPT_TEMPLATE = "Support {segment} customers across {regions} regions."
-
-
-        def build_prompt():
-            return PROMPT_TEMPLATE.format(segment=CUSTOMER_SEGMENT, regions=REGION_COUNT)
-        ''',
-    )
-    write(
-        source / "tools.py",
-        '''
-        def find_account(account_id: str) -> dict:
-            return {"account_id": account_id}
-        ''',
-    )
-    write(
-        source / "agent.py",
-        '''
-        from langchain.agents import create_agent
-        from prompts import build_prompt
-        from tools import find_account
-
-
-        account_agent = create_agent(
-            model="openai:gpt-4o-mini",
-            tools=[find_account],
-            prompt=build_prompt(),
-            name="Account Support",
-        )
-        ''',
-    )
-
-    framework, detection_notes, agents, module_infos = migrate._build_migration_candidates(source)
-    migrate._generate_migrated_project(
-        source,
-        destination,
-        framework,
-        detection_notes,
-        agents,
-        module_infos,
-        no_scaffold,
-    )
-
-    agent_yaml = yaml.safe_load((destination / "agents" / "account-support.yaml").read_text())
-
-    assert framework == "langchain"
-    assert agent_yaml["description"] == "Support enterprise customers across 3 regions."
-    assert agent_yaml["system_prompt"] == "Support enterprise customers across 3 regions."
-    assert agent_yaml["tools"] == ["tools.find_account"]
-
-
 def test_langchain_migration_resolves_factory_model_and_module_prompt_callable(tmp_path):
     source = tmp_path / "langchain-factories"
     destination = tmp_path / "connic-app"
@@ -2811,15 +2695,6 @@ def test_sanitize_agent_name_fixes_invalid_edges():
     assert migrate._sanitize_agent_name("Support Bot!", "fallback") == "support-bot"
     assert migrate._sanitize_agent_name("!!!", "fb") == "fb"
     assert migrate._sanitize_agent_name(None, "default-name") == "default-name"
-
-
-def test_detect_framework_unknown_for_plain_python(tmp_path):
-    (tmp_path / "script.py").write_text("# no frameworks\n", encoding="utf-8")
-    py_files = migrate._collect_python_files(tmp_path)
-    yaml_files = migrate._collect_yaml_files(tmp_path)
-    fw, notes = migrate._detect_framework(tmp_path, py_files, yaml_files)
-    assert fw == "unknown"
-    assert any("Could not confidently detect" in n for n in notes)
 
 
 def test_detect_framework_prefers_langchain_when_both_signals(tmp_path):

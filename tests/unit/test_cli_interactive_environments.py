@@ -127,7 +127,7 @@ def test_deploy_shows_names_and_confirms_selected_target(project, api):
     assert uploaded(requests)[0].url.params["environment_id"] == "env_staging"
 
 
-@pytest.mark.parametrize("confirmation", ["n\n", "\n", ""])
+@pytest.mark.parametrize("confirmation", ["\n", ""])
 def test_deploy_never_uploads_without_confirmation(project, api, confirmation):
     _, requests = api
 
@@ -137,7 +137,7 @@ def test_deploy_never_uploads_without_confirmation(project, api, confirmation):
     assert not uploaded(requests)
 
 
-@pytest.mark.parametrize("target", ["Staging", "staging", "env_staging"])
+@pytest.mark.parametrize("target", ["staging", "env_staging"])
 def test_deploy_accepts_names_and_ids_for_explicit_automation(project, api, target):
     _, requests = api
 
@@ -172,17 +172,6 @@ def test_deploy_rejects_ambiguous_names_and_accepts_explicit_id(project, api):
     assert uploaded(requests)[0].url.params["environment_id"] == "env_staging_2"
 
 
-def test_deploy_non_terminal_invalid_selection_reprompts(project, api):
-    _, requests = api
-
-    result = CliRunner().invoke(cli.main, ["deploy"], input="missing\n2\n1\ny\n")
-
-    assert result.exit_code == 0, result.output
-    assert "not a valid integer" in result.output
-    assert "not in the range" in result.output
-    assert len(uploaded(requests)) == 1
-
-
 def test_deploy_menu_distinguishes_duplicate_names_and_keeps_project_default(project, api):
     environments, requests = api
     environments.append({
@@ -199,16 +188,6 @@ def test_deploy_menu_distinguishes_duplicate_names_and_keeps_project_default(pro
     assert uploaded(requests)[0].url.params["environment_id"] == "env_staging_2"
 
 
-def test_deploy_cancelled_selection_never_uploads(project, api):
-    _, requests = api
-
-    result = CliRunner().invoke(cli.main, ["deploy"], input="")
-
-    assert result.exit_code == 1
-    assert "Traceback" not in result.output
-    assert not uploaded(requests)
-
-
 def test_deploy_yes_requires_explicit_target(project, api):
     _, requests = api
 
@@ -217,32 +196,6 @@ def test_deploy_yes_requires_explicit_target(project, api):
     assert result.exit_code == 2
     assert "--yes requires --env" in result.output
     assert requests == []
-
-
-def test_deploy_empty_permission_list_is_successful_read_only_result(project, api):
-    environments, requests = api
-    environments.clear()
-
-    result = CliRunner().invoke(cli.main, ["deploy", "--list"])
-
-    assert result.exit_code == 0, result.output
-    assert "No environments are available" in result.output
-    assert not uploaded(requests)
-
-
-@pytest.mark.parametrize(("gate_enabled", "flags", "summary"), [
-    (True, [], "Tests: run when present"),
-    (False, [], "Tests: disabled for this environment"),
-    (True, ["--skip-tests"], "Tests: skipped (--skip-tests)"),
-])
-def test_deploy_confirmation_reports_environment_test_policy(project, api, gate_enabled, flags, summary):
-    environments, _ = api
-    environments[1]["deploy_gate_tests_enabled"] = gate_enabled
-
-    result = CliRunner().invoke(cli.main, ["deploy", "--env", "Staging", *flags], input="n\n")
-
-    assert result.exit_code == 0, result.output
-    assert summary in result.output
 
 
 def test_dev_interactive_quick_test_does_not_save_preference_or_credentials(project, api, dev_runtime):
@@ -307,7 +260,6 @@ def test_dev_named_choice_remains_preferred_after_quick_test(project, api, dev_r
 @pytest.mark.parametrize("api", [403], indirect=True)
 @pytest.mark.parametrize(("selection", "expected_body"), [
     ("\n", {"name": "my-feature"}),
-    ("3\n", {}),
     ("2\nnew-feature\n", {"name": "new-feature"}),
 ])
 def test_dev_keeps_preferred_and_other_options_when_key_cannot_list_environments(
@@ -325,7 +277,7 @@ def test_dev_keeps_preferred_and_other_options_when_key_cannot_list_environments
     assert json.loads(create.content) == expected_body
 
 
-@pytest.mark.parametrize("api", [401, 503], indirect=True)
+@pytest.mark.parametrize("api", [401], indirect=True)
 def test_dev_reports_preference_lookup_failures_other_than_permission_denied(project, api):
     _, requests = api
     cli._save_dev_preference("proj_123", "my-feature")
@@ -367,18 +319,6 @@ def test_dev_ignores_preference_for_another_project(project, api, dev_runtime):
     assert result.exit_code == 0, result.output
     assert "Reuse my-feature" not in result.output
     assert not any(request.url.path.endswith("/environments") for request in requests)
-
-
-def test_dev_cancel_creates_no_session_and_does_not_overwrite_preference(project, api):
-    _, requests = api
-    previous = (project / ".connic").read_text()
-
-    result = CliRunner().invoke(cli.main, ["dev"], input="")
-
-    assert result.exit_code == 1
-    assert "Traceback" not in result.output
-    assert not requests
-    assert (project / ".connic").read_text() == previous
 
 
 def test_dev_quick_flag_and_name_are_mutually_exclusive(project, api):

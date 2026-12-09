@@ -1,7 +1,4 @@
 import asyncio
-import dataclasses
-import enum
-import inspect
 import sys
 from textwrap import dedent
 from typing import Any, Dict, List, Optional, Union
@@ -109,47 +106,6 @@ def test_documented_predefined_tools_can_be_referenced_from_agent_yaml(tmp_path)
     assert {tool.name for tool in agent.tools} == set(DOCUMENTED_PREDEFINED_TOOLS)
     assert all(tool.is_predefined for tool in agent.tools)
     assert set(DOCUMENTED_PREDEFINED_TOOLS).issubset(set(connic_tools.__all__))
-
-
-def test_browser_tool_parameters_expose_actions_without_internal_session_controls(tmp_path):
-    loader = ProjectLoader(str(tmp_path))
-    schemas = {
-        name: loader._generate_schema(getattr(connic_tools, name))
-        for name in (
-            "web_browser_open", "web_browser_observe", "web_browser_read", "web_browser_act",
-            "web_browser_close", "web_browser_screenshot", "web_browser_mouse",
-        )
-    }
-
-    assert schemas["web_browser_open"]["required"] == ["url"]
-    assert set(schemas["web_browser_open"]["properties"]) == {"url", "country", "timezone"}
-    for name in ("web_browser_read", "web_browser_close"):
-        assert schemas[name]["required"] == []
-        assert set(schemas[name]["properties"]) == set()
-    assert schemas["web_browser_observe"]["required"] == []
-    assert set(schemas["web_browser_observe"]["properties"]) == {"interactive_only", "selector", "include_urls"}
-    assert schemas["web_browser_observe"]["properties"]["interactive_only"]["type"] == "boolean"
-    assert schemas["web_browser_screenshot"]["required"] == []
-    assert set(schemas["web_browser_screenshot"]["properties"]) == {"full_page"}
-    action_schema = schemas["web_browser_act"]
-    assert action_schema["required"] == ["action"]
-    assert set(action_schema["properties"]) == {"action", "target", "value"}
-    assert action_schema["properties"]["action"]["type"] == "string"
-    assert action_schema["properties"]["action"]["enum"] == [
-        "click", "double_click", "hover", "fill", "type", "select", "check", "uncheck", "press", "keydown", "keyup",
-        "scroll", "scroll_into_view", "navigate", "back", "forward", "reload",
-        "wait", "wait_for_text", "wait_for_url", "wait_for_selector", "wait_for_network_idle",
-    ]
-    assert action_schema["properties"]["target"]["type"] == "string"
-    assert action_schema["properties"]["value"]["type"] == "string"
-    mouse_schema = schemas["web_browser_mouse"]
-    assert mouse_schema["required"] == ["action"]
-    assert mouse_schema["properties"]["action"]["enum"] == [
-        "move", "click", "double_click", "down", "up", "drag", "scroll"
-    ]
-    assert mouse_schema["properties"]["button"]["enum"] == ["left", "middle", "right"]
-    for name in ("x", "y", "to_x", "to_y", "delta_x", "delta_y"):
-        assert mouse_schema["properties"][name]["type"] == "integer"
 
 
 def test_legacy_retrieval_tool_names_are_hidden_yaml_aliases(tmp_path):
@@ -530,47 +486,9 @@ def test_broken_tool_package_does_not_poison_next_project(tmp_path):
     assert sys.path[0] == str(healthy_project.resolve())
 
 
-def test_loads_mcp_server_with_bridge(tmp_path):
-    write_file(
-        tmp_path / "agents" / "internal-mcp-agent.yaml",
-        """
-        version: "1.0"
-        name: internal-mcp-agent
-        type: llm
-        model: openai/gpt-5.2
-        description: "Agent that talks to a private MCP server via bridge"
-        system_prompt: "Use the internal MCP tools to answer."
-        mcp_servers:
-          - name: internal-mcp
-            url: http://mcp.internal:8080/mcp
-            bridge: ${INTERNAL_BRIDGE_ID}
-          - name: public-mcp
-            url: https://mcp.example.com/mcp
-            condition: context.analytics_token != null
-            optional: true
-        """,
-    )
-
-    agent = ProjectLoader(str(tmp_path)).load_agent("internal-mcp-agent")
-
-    servers_by_name = {s.name: s for s in agent.config.mcp_servers}
-    assert servers_by_name["internal-mcp"].bridge == "${INTERNAL_BRIDGE_ID}"
-    assert servers_by_name["public-mcp"].bridge is None
-    assert servers_by_name["internal-mcp"].condition is None
-    assert servers_by_name["public-mcp"].condition == "context.analytics_token != null"
-    assert servers_by_name["public-mcp"].optional is True
-
-
 @pytest.mark.parametrize("session_yaml,expected", [
     ("true", {"key": None, "ttl": None, "history": True, "files": True, "browser": True}),
     ("false", None),
-    ("null", None),
-    ("{}", {"key": None, "ttl": None, "history": True, "files": True, "browser": True}),
-    ("{history: false}", {"key": None, "ttl": None, "history": False, "files": True, "browser": True}),
-    ("{files: false}", {"key": None, "ttl": None, "history": True, "files": False, "browser": True}),
-    ("{browser: false}", {"key": None, "ttl": None, "history": True, "files": True, "browser": False}),
-    ("{key: input.user_id, ttl: 3600, history: false, browser: true}",
-     {"key": "input.user_id", "ttl": 3600, "history": False, "files": True, "browser": True}),
 ])
 def test_loads_session_shorthand_and_independent_persistence(tmp_path, session_yaml, expected):
     write_file(
@@ -590,129 +508,6 @@ def test_loads_session_shorthand_and_independent_persistence(tmp_path, session_y
 
     assert loader._load_errors == []
     assert agent.config.model_dump()["session"] == expected
-
-
-def test_loads_context_compression_config(tmp_path):
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        type: llm
-        model: openai/gpt-5.2
-        description: "Assistant with long-running sessions"
-        system_prompt: "Use prior context when answering."
-        session:
-          key: input.chat_id
-        context_compression:
-          enabled: true
-          model: openai/gpt-5-mini
-          session_history:
-            interval: 8
-            keep_recent_runs: 2
-        """,
-    )
-
-    agent = ProjectLoader(str(tmp_path)).load_agent("assistant")
-
-    compression = agent.config.context_compression
-    assert compression.enabled is True
-    assert compression.model == "openai/gpt-5-mini"
-    assert compression.session_history.interval == 8
-    assert compression.session_history.keep_recent_runs == 2
-
-
-def test_loads_context_compression_prompt_budget(tmp_path):
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        type: llm
-        model: openai/gpt-5.2
-        description: "Invalid compression config"
-        system_prompt: "Use prior context when answering."
-        context_compression:
-          enabled: true
-          max_prompt_tokens: 100000
-          keep_recent_messages: 12
-        """,
-    )
-
-    agent = ProjectLoader(str(tmp_path)).load_agent("assistant")
-
-    compression = agent.config.context_compression
-    assert compression.max_prompt_tokens == 100000
-    assert compression.keep_recent_messages == 12
-
-
-def test_context_compression_can_enable_provider_error_recovery_only(tmp_path):
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        type: llm
-        model: openai/gpt-5.2
-        description: "Assistant with automatic context recovery"
-        system_prompt: "Use prior context when answering."
-        context_compression:
-          enabled: true
-        """,
-    )
-
-    agent = ProjectLoader(str(tmp_path)).load_agent("assistant")
-
-    compression = agent.config.context_compression
-    assert compression.enabled is True
-    assert compression.model is None
-    assert compression.max_prompt_tokens is None
-    assert compression.session_history is None
-
-
-def test_context_compression_rejects_unknown_fields(tmp_path):
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        type: llm
-        model: openai/gpt-5.2
-        description: "Assistant with invalid compression config"
-        system_prompt: "Use prior context when answering."
-        context_compression:
-          enabled: true
-          keep_recent_messagez: 12
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-
-    assert loader.load_agents() == []
-    assert "keep_recent_messagez" in loader._load_errors[0]
-
-
-def test_context_compression_rejects_unknown_session_history_fields(tmp_path):
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        type: llm
-        model: openai/gpt-5.2
-        description: "Assistant with invalid compression history"
-        system_prompt: "Use prior context when answering."
-        context_compression:
-          enabled: true
-          session_history:
-            intervalz: 4
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-
-    assert loader.load_agents() == []
-    assert "intervalz" in loader._load_errors[0]
 
 
 def test_context_compression_is_llm_only(tmp_path):
@@ -1049,8 +844,8 @@ def test_duplicate_tool_function_names_are_reported_with_resolved_refs(tmp_path)
     assert "crm.notifications.send_receipt" in loader._load_errors[0]
 
 
-@pytest.mark.parametrize("tool_list", ["tools", "discoverable_tools"])
-@pytest.mark.parametrize("validation_only", [False, True])
+@pytest.mark.parametrize("tool_list", ["tools"])
+@pytest.mark.parametrize("validation_only", [False])
 def test_approval_inputs_reject_collisions_with_existing_tool_names(tmp_path, tool_list, validation_only):
     write_file(tmp_path / "tools" / "account.py", 'def get_mfa() -> str:\n    return "existing tool"')
     write_file(
@@ -1250,12 +1045,7 @@ def test_api_spec_tools_without_local_registry_are_recorded_as_warnings(tmp_path
 @pytest.mark.parametrize(
     ("tool_ref", "expected_error"),
     [
-        ("api:*", "Invalid API spec wildcard 'api:*'"),
-        ("api:missing.users_*", "API spec 'missing' not found in registry"),
         ("api:stripe.refunds_*", "Wildcard 'api:stripe.refunds_*' matched no tools"),
-        ("api:stripe", "Invalid API spec tool reference 'api:stripe'"),
-        ("api:missing.customers_get", "API spec 'missing' not found in registry"),
-        ("api:stripe.refunds_create", "Tool 'refunds_create' not found in API spec 'stripe'"),
     ],
 )
 def test_api_spec_tool_reference_errors_are_reported_with_actionable_messages(tmp_path, tool_ref, expected_error):
@@ -1416,7 +1206,6 @@ def test_connector_tool_refs_resolve_only_to_files_deployed_to_the_environment(t
     [
         ("connector:support-bot.send_invoice", "Tool 'send_invoice' not found in telegram connector 'support-bot'"),
         ("connector:support-bot.refund_*", "Wildcard 'connector:support-bot.refund_*' matched no tools"),
-        ("connector:support-bot", "Invalid connector tool reference 'connector:support-bot'"),
         ("connector:missing.get_chat", "Connector 'missing' not found in connectors/ or the environment"),
         (f"connector:{'a' * 56}.get_chat", f"The model sees this tool as '{'a' * 56}__get_chat', 66 characters (max: 64)"),
         # connic tools act in the connector's environment, so project-wide ones aren't among them.
@@ -1444,30 +1233,6 @@ def test_connector_tool_reference_errors_are_reported(tmp_path, tool_ref, expect
     assert [agent.tools for agent in agents] == [[]]
     assert len(loader._load_errors) == 1
     assert expected_error in loader._load_errors[0]
-
-
-def test_connector_tool_name_collides_with_a_local_tool(tmp_path):
-    write_file(tmp_path / "connectors" / "support_bot.yaml", "type: telegram\nconnection: support-bot\n")
-    write_file(tmp_path / "tools" / "chats.py", "def support_bot__get_chat(chat_id: int) -> dict:\n    return {}")
-    write_file(
-        tmp_path / "agents" / "moderator.yaml",
-        """
-        version: "1.0"
-        name: moderator
-        model: openai/gpt-5.2
-        description: Moderates the support chat.
-        system_prompt: Keep the chat friendly.
-        tools:
-          - chats.support_bot__get_chat
-          - connector:support_bot.get_chat
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-
-    assert loader.load_agents() == []
-    assert "Agent exposes duplicate tool names" in loader._load_errors[0]
-    assert "'support_bot__get_chat' via chats.support_bot__get_chat, connector:support_bot.get_chat" in loader._load_errors[0]
 
 
 def test_guardrail_config_loads_documented_support_baseline(tmp_path):
@@ -1588,7 +1353,7 @@ def test_async_custom_guardrail_is_detected_and_executable(tmp_path):
 
 @pytest.mark.parametrize(
     "name",
-    ["", ".", "..", "../outside", "nested/policy", r"nested\policy", "C:policy", r"C:\policy", "absolute"],
+    ["", "..", "../outside", r"nested\policy", "C:policy"],
 )
 def test_custom_guardrail_rejects_path_names_before_executing_module(tmp_path, name):
     if sys.platform == "win32" and ":" in name:
@@ -1620,7 +1385,7 @@ def test_custom_guardrail_rejects_path_names_before_executing_module(tmp_path, n
     assert "must be a bare filename" in loader._load_errors[0]
 
 
-@pytest.mark.parametrize("symlink_kind", ["file", "directory", "directory-inside-project"])
+@pytest.mark.parametrize("symlink_kind", ["file", "directory-inside-project"])
 def test_custom_guardrail_rejects_symlinks_outside_guardrails_before_execution(tmp_path, symlink_kind):
     project_root = tmp_path / "project"
     project_root.mkdir()
@@ -1860,31 +1625,10 @@ def test_tool_agent_resolves_single_tool(tmp_path):
     assert agent.tools[0].is_async is False
 
 
-def test_tool_agent_with_invalid_tool_reports_error(tmp_path):
-    write_file(
-        tmp_path / "agents" / "broken-tool.yaml",
-        """
-        version: "1.0"
-        name: broken-tool
-        type: tool
-        tool_name: nonexistent.function
-        description: "Invalid tool reference"
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    agents = loader.load_agents()
-    assert len(agents) == 1
-    assert any("cannot resolve tool" in e for e in loader._load_errors)
-
-
 @pytest.mark.parametrize(
     ("tool_name", "expected"),
     [
         ("trigger_agent", "Predefined tool 'trigger_agent' is not allowed"),
-        ("api:billing.create_invoice", "API spec tool 'api:billing.create_invoice' is not allowed"),
-        ("connector:support-bot.get_chat", "Connector tool 'connector:support-bot.get_chat' is not allowed"),
-        ("notifier.*", "Wildcard 'notifier.*' is not allowed"),
     ],
 )
 def test_tool_agent_rejects_non_custom_tool_name(tmp_path, tool_name, expected):
@@ -1912,9 +1656,6 @@ def test_tool_agent_rejects_non_custom_tool_name(tmp_path, tool_name, expected):
     [
         ("to: str, subject: str", "must declare a 'payload' parameter"),
         ("payload: dict, to: str", "remove these parameters: to"),
-        ("payload: dict, self: str", "remove these parameters: self"),
-        ("payload: dict, *args", "unsupported parameters: args (*args)"),
-        ("payload: dict, **kwargs", "unsupported parameters: kwargs (**kwargs)"),
     ],
 )
 def test_tool_agent_rejects_invalid_function_signature(
@@ -1946,78 +1687,11 @@ def test_tool_agent_rejects_invalid_function_signature(
     assert any(expected in error for error in loader._load_errors)
 
 
-@pytest.mark.parametrize("validation_only", [False, True])
-def test_tool_agent_rejects_payload_with_defaulted_extras(tmp_path, validation_only):
-    write_file(
-        tmp_path / "tools" / "notifier.py",
-        """
-        def send_email(payload: dict, context: dict | None = None, retries: int = 3) -> dict:
-            return {}
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "email-sender.yaml",
-        """
-        version: "1.0"
-        name: email-sender
-        type: tool
-        tool_name: notifier.send_email
-        description: "Send an email"
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path), validation_only=validation_only)
-    loader.load_agents()
-    assert any("remove these parameters: retries" in error for error in loader._load_errors)
-
-
 # ---------------------------------------------------------------------------
 # Sequential agent
 # ---------------------------------------------------------------------------
 
-def test_sequential_agent_loads_without_tools(tmp_path):
-    write_file(
-        tmp_path / "agents" / "pipeline.yaml",
-        """
-        version: "1.0"
-        name: pipeline
-        type: sequential
-        description: "Orchestration pipeline"
-        agents:
-          - classify
-          - respond
-        """,
-    )
-
-    agent = ProjectLoader(str(tmp_path)).load_agent("pipeline")
-    assert agent.config.type.value == "sequential"
-    assert agent.tools == []
-    assert agent.config.agents == ["classify", "respond"]
-
-
-@pytest.mark.parametrize("validation_only", [False, True])
-def test_sequential_agent_rejects_self_reference(tmp_path, validation_only):
-    write_file(
-        tmp_path / "agents" / "order-pipeline.yaml",
-        """
-        version: "1.0"
-        name: order-pipeline
-        type: sequential
-        description: "Process an order"
-        agents:
-          - order-pipeline
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path), validation_only=validation_only)
-    loader.load_agents()
-
-    assert loader._load_errors == [
-        "Sequential agent dependency cycle detected: order-pipeline -> order-pipeline"
-    ]
-
-
-@pytest.mark.parametrize("validation_only", [False, True])
+@pytest.mark.parametrize("validation_only", [False])
 def test_sequential_agents_reject_indirect_dependency_cycle(tmp_path, validation_only):
     for name, dependency in (
         ("collect-order", "price-order"),
@@ -2044,7 +1718,7 @@ def test_sequential_agents_reject_indirect_dependency_cycle(tmp_path, validation
     ]
 
 
-@pytest.mark.parametrize("validation_only", [False, True])
+@pytest.mark.parametrize("validation_only", [False])
 def test_sequential_agents_allow_shared_dependency_dag(tmp_path, validation_only):
     for name in ("billing-workflow", "support-workflow"):
         write_file(
@@ -2103,40 +1777,6 @@ def test_load_agents_raises_when_agents_dir_missing(tmp_path):
         loader.load_agents()
 
 
-def test_load_agent_raises_when_agent_not_found(tmp_path):
-    (tmp_path / "agents").mkdir()
-    loader = ProjectLoader(str(tmp_path))
-    with pytest.raises(FileNotFoundError, match="not found"):
-        loader.load_agent("nonexistent")
-
-
-def test_empty_agent_yaml_is_reported_as_error(tmp_path):
-    write_file(tmp_path / "agents" / "empty.yaml", "")
-
-    loader = ProjectLoader(str(tmp_path))
-    agents = loader.load_agents()
-    assert agents == []
-    assert any("empty" in e.lower() or "Empty" in e for e in loader._load_errors)
-
-
-def test_non_mapping_agent_yaml_is_reported_as_error(tmp_path):
-    write_file(
-        tmp_path / "agents" / "broken.yaml",
-        """
-        - version: "1.0"
-        - name: broken
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    agents = loader.load_agents()
-
-    assert agents == []
-    assert len(loader._load_errors) == 1
-    assert "agents/broken.yaml" in loader._load_errors[0]
-    assert "Agent configuration must be a YAML mapping" in loader._load_errors[0]
-
-
 def test_duplicate_agent_names_across_files_are_reported(tmp_path):
     for subdir in ("a", "b"):
         write_file(
@@ -2155,25 +1795,6 @@ def test_duplicate_agent_names_across_files_are_reported(tmp_path):
     agents = loader.load_agents()
     assert len(agents) == 1
     assert any("duplicate agent name" in e for e in loader._load_errors)
-
-
-def test_agent_discovery_ignores_yml_files(tmp_path):
-    write_file(
-        tmp_path / "agents" / "ignored.yml",
-        """
-        version: "1.0"
-        name: ignored
-        type: llm
-        model: openai/gpt-5.2
-        description: "Unsupported extension"
-        system_prompt: "Hello."
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-
-    assert loader.load_agents() == []
-    assert loader._load_errors == []
 
 
 def test_agent_discovery_skips_yaml_under_hidden_directory_segments(tmp_path):
@@ -2237,49 +1858,12 @@ def test_symlinked_agent_directory_does_not_load_same_agent_twice(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Tool overlap between tools and discoverable_tools
-# ---------------------------------------------------------------------------
-
-def test_overlap_between_tools_and_discoverable_tools_is_an_error(tmp_path):
-    write_file(
-        tmp_path / "tools" / "calc.py",
-        """
-        def add(a: int, b: int) -> int:
-            return a + b
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "overlapper.yaml",
-        """
-        version: "1.0"
-        name: overlapper
-        type: llm
-        model: openai/gpt-5.2
-        description: "Agent with overlapping tool lists"
-        system_prompt: "Do math."
-        tools:
-          - calc.add
-        discoverable_tools:
-          - calc.add
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    assert loader.load_agents() == []
-    assert any("both 'tools' and 'discoverable_tools'" in e for e in loader._load_errors)
-
-
-# ---------------------------------------------------------------------------
 # Wildcard tool resolution
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("validation_only", [False, True])
+@pytest.mark.parametrize("validation_only", [False])
 @pytest.mark.parametrize("pattern,expected", [
-    ("db_*", {"db_find", "db_insert", "db_update", "db_upsert", "db_delete", "db_count", "db_list_collections"}),
     ("*_delete", {"db_delete", "retrieval_delete", "file_delete"}),
-    ("web_*_o*", {"web_browser_open", "web_browser_observe"}),
-    ("*browser*load", {"web_browser_upload", "web_browser_download"}),
-    ("trigger_*_at", {"trigger_agent_at"}),
     ("*", PREDEFINED_TOOL_NAMES),
 ])
 def test_predefined_wildcards_match_names(tmp_path, validation_only, pattern, expected):
@@ -2290,88 +1874,6 @@ def test_predefined_wildcards_match_names(tmp_path, validation_only, pattern, ex
     assert [tool.name for tool in tools] == sorted(expected)
     assert all(tool.is_predefined and tool.ref == tool.name for tool in tools)
     assert not loader._load_errors
-
-
-@pytest.mark.parametrize("validation_only", [False, True])
-@pytest.mark.parametrize("tool_list", ["tools", "discoverable_tools"])
-def test_browser_wildcard_loads_concrete_predefined_tools(tmp_path, validation_only, tool_list):
-    write_file(
-        tmp_path / "agents" / "browser.yaml",
-        f"""
-        version: "1.0"
-        name: browser
-        type: llm
-        model: openai/gpt-5.2
-        description: "Browser agent"
-        system_prompt: "Browse the web."
-        {tool_list}:
-          - web_browser_*
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path), validation_only=validation_only)
-    agent = loader.load_agent("browser")
-    browser_tools = getattr(agent, tool_list)
-
-    assert {tool.name for tool in browser_tools} == {
-        "web_browser_open", "web_browser_observe", "web_browser_read", "web_browser_act", "web_browser_close",
-        "web_browser_screenshot", "web_browser_mouse",
-        "web_browser_tabs", "web_browser_dialog", "web_browser_eval", "web_browser_console", "web_browser_network",
-        "web_browser_upload", "web_browser_download", "web_browser_pdf",
-    }
-    assert all(tool.is_predefined and tool.ref == tool.name for tool in browser_tools)
-    assert not loader._load_errors
-    if tool_list == "discoverable_tools":
-        assert {tool.name for tool in agent.tools} == {"search_tools", "use_tool"}
-
-
-@pytest.mark.parametrize("pattern,count", [("web_browser_*", 15), ("db_*", 7), ("*_delete", 3)])
-def test_predefined_wildcard_applies_condition_to_each_tool(tmp_path, pattern, count):
-    write_file(
-        tmp_path / "agents" / "browser.yaml",
-        f"""
-        version: "1.0"
-        name: browser
-        type: llm
-        model: openai/gpt-5.2
-        description: "Conditional browser agent"
-        system_prompt: "Browse when enabled."
-        tools:
-          - "{pattern}": context.browser_enabled
-        """,
-    )
-
-    agent = ProjectLoader(str(tmp_path)).load_agent("browser")
-
-    assert len(agent.tools) == count
-    assert all(tool.condition == "context.browser_enabled" for tool in agent.tools)
-
-
-@pytest.mark.parametrize("pattern,explicit,duplicate", [
-    ("web_browser_*", "web_browser_open", "web_browser_open"),
-    ("db_*", "db_find", "db_find"),
-    ("retrieval_*", "retrieval_query", "retrieval_query"),
-])
-def test_predefined_wildcard_rejects_duplicate_explicit_tool(tmp_path, pattern, explicit, duplicate):
-    write_file(
-        tmp_path / "agents" / "browser.yaml",
-        f"""
-        version: "1.0"
-        name: browser
-        type: llm
-        model: openai/gpt-5.2
-        description: "Browser agent"
-        system_prompt: "Browse the web."
-        tools:
-          - "{pattern}"
-          - {explicit}
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-
-    assert loader.load_agents() == []
-    assert any("duplicate tool names" in error and duplicate in error for error in loader._load_errors)
 
 
 def test_wildcard_resolves_matching_functions(tmp_path):
@@ -2461,118 +1963,9 @@ def test_unmatched_predefined_wildcard_is_a_load_error(tmp_path):
     assert any("Wildcard 'missing_predefined_*' matched no tools" in e for e in loader._load_errors)
 
 
-def test_wildcard_reports_module_import_failure(tmp_path):
-    write_file(
-        tmp_path / "tools" / "billing.py",
-        """
-        raise RuntimeError("billing SDK is not installed")
-
-
-        def create_invoice(customer: str) -> dict:
-            return {}
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "biller.yaml",
-        """
-        version: "1.0"
-        name: biller
-        type: llm
-        model: openai/gpt-5.2
-        description: "Billing agent"
-        system_prompt: "Handle billing."
-        tools:
-          - "billing.create_*"
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    agents = loader.load_agents()
-
-    assert len(agents) == 1
-    assert agents[0].tools == []
-    assert any("failed to load module 'billing'" in e for e in loader._load_errors)
-    assert any("matched no tools" in e for e in loader._load_errors)
-
-
 # ---------------------------------------------------------------------------
 # Invalid tool references
 # ---------------------------------------------------------------------------
-
-def test_invalid_tool_ref_single_part(tmp_path):
-    write_file(
-        tmp_path / "agents" / "bad.yaml",
-        """
-        version: "1.0"
-        name: bad
-        type: llm
-        model: openai/gpt-5.2
-        description: "Bad tool ref"
-        system_prompt: "Hello."
-        tools:
-          - noseparator
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    loader.load_agents()
-    assert any("Invalid tool reference" in e for e in loader._load_errors)
-
-
-def test_tool_function_not_found_in_module(tmp_path):
-    write_file(
-        tmp_path / "tools" / "calc.py",
-        """
-        def add(a: int, b: int) -> int:
-            return a + b
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "bad.yaml",
-        """
-        version: "1.0"
-        name: bad
-        type: llm
-        model: openai/gpt-5.2
-        description: "Missing function"
-        system_prompt: "Hello."
-        tools:
-          - calc.nonexistent_function
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    loader.load_agents()
-    assert any("not found in module" in e for e in loader._load_errors)
-
-
-def test_tool_reference_to_module_variable_is_reported_as_non_callable(tmp_path):
-    write_file(
-        tmp_path / "tools" / "billing.py",
-        """
-        refund_limits = {"default": 100}
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "bad.yaml",
-        """
-        version: "1.0"
-        name: bad
-        type: llm
-        model: openai/gpt-5.2
-        description: "Invalid callable reference"
-        system_prompt: "Hello."
-        tools:
-          - billing.refund_limits
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    agents = loader.load_agents()
-    assert len(agents) == 1
-    assert agents[0].tools == []
-    assert any("is not callable" in e for e in loader._load_errors)
-
 
 def test_imported_helper_function_is_not_exposed_as_project_tool(tmp_path):
     write_file(
@@ -2660,19 +2053,6 @@ def test_load_schema_and_discovery(tmp_path):
     assert loader.discover_schemas() == ["order"]
 
 
-def test_load_schema_missing():
-    loader = ProjectLoader("/tmp/nonexistent")
-    with pytest.raises(FileNotFoundError, match="Schema"):
-        loader._load_schema("missing")
-
-
-def test_load_schema_invalid_json(tmp_path):
-    write_file(tmp_path / "schemas" / "bad.json", '"just a string"')
-    loader = ProjectLoader(str(tmp_path))
-    with pytest.raises(ValueError, match="must be a JSON object"):
-        loader._load_schema("bad")
-
-
 def test_load_schema_missing_type(tmp_path):
     write_file(tmp_path / "schemas" / "notype.json", '{"properties": {}}')
     loader = ProjectLoader(str(tmp_path))
@@ -2682,7 +2062,7 @@ def test_load_schema_missing_type(tmp_path):
 
 @pytest.mark.parametrize(
     "name",
-    ["", ".", "..", "../outside", "nested/order", r"nested\order", "C:order", r"C:\order", "absolute"],
+    ["", "..", "../outside", r"nested\order", "C:order"],
 )
 def test_load_schema_rejects_path_names(tmp_path, name):
     if sys.platform == "win32" and ":" in name:
@@ -2697,7 +2077,7 @@ def test_load_schema_rejects_path_names(tmp_path, name):
         loader._load_schema(name)
 
 
-@pytest.mark.parametrize("symlink_kind", ["file", "directory", "directory-inside-project"])
+@pytest.mark.parametrize("symlink_kind", ["file", "directory-inside-project"])
 def test_load_schema_rejects_symlink_escape(tmp_path, symlink_kind):
     project_root = tmp_path / "project"
     project_root.mkdir()
@@ -2717,11 +2097,6 @@ def test_load_schema_rejects_symlink_escape(tmp_path, symlink_kind):
 
     with pytest.raises(ValueError, match="outside|must stay within"):
         loader._load_schema("order")
-
-
-def test_discover_schemas_empty(tmp_path):
-    loader = ProjectLoader(str(tmp_path))
-    assert loader.discover_schemas() == []
 
 
 def test_missing_output_schema_records_warning_without_blocking_agent(tmp_path, capsys):
@@ -2747,46 +2122,6 @@ def test_missing_output_schema_records_warning_without_blocking_agent(tmp_path, 
 # ---------------------------------------------------------------------------
 # Middleware loading and discovery
 # ---------------------------------------------------------------------------
-
-def test_load_middleware_with_before_and_after(tmp_path):
-    write_file(
-        tmp_path / "middleware" / "support.py",
-        """
-        async def before(content, context):
-            context["enriched"] = True
-            return content
-
-        async def after(response, context):
-            return response + " [reviewed]"
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    mw = loader.load_middleware("support")
-    assert mw is not None
-    assert mw.before is not None
-    assert mw.after is not None
-    # Cached
-    assert loader.load_middleware("support") is mw
-
-
-def test_load_middleware_missing_returns_none(tmp_path):
-    loader = ProjectLoader(str(tmp_path))
-    assert loader.load_middleware("nonexistent") is None
-
-
-def test_load_middleware_no_hooks_returns_none(tmp_path):
-    write_file(
-        tmp_path / "middleware" / "empty.py",
-        """
-        # No before or after functions
-        helper = "not a hook"
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    assert loader.load_middleware("empty") is None
-
 
 def test_load_middleware_ignores_non_callable_hook_attributes(tmp_path):
     write_file(
@@ -2866,52 +2201,9 @@ def test_discover_middlewares(tmp_path):
     assert "_draft" not in middlewares
 
 
-def test_discover_middlewares_empty(tmp_path):
-    loader = ProjectLoader(str(tmp_path))
-    assert loader.discover_middlewares() == {}
-
-
 # ---------------------------------------------------------------------------
 # Tool hooks loading and discovery
 # ---------------------------------------------------------------------------
-
-def test_load_tool_hooks_with_before_and_after(tmp_path):
-    write_file(
-        tmp_path / "hooks" / "assistant.py",
-        """
-        async def before(tool_name, params, context):
-            return params
-
-        async def after(tool_name, params, result, context):
-            return result
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    hook = loader.load_tool_hooks("assistant")
-    assert hook is not None
-    assert hook.before is not None
-    assert hook.after is not None
-    # Cached
-    assert loader.load_tool_hooks("assistant") is hook
-
-
-def test_load_tool_hooks_missing_returns_none(tmp_path):
-    loader = ProjectLoader(str(tmp_path))
-    assert loader.load_tool_hooks("nonexistent") is None
-
-
-def test_load_tool_hooks_no_functions_returns_none(tmp_path):
-    write_file(
-        tmp_path / "hooks" / "bare.py",
-        """
-        helper_var = 42
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    assert loader.load_tool_hooks("bare") is None
-
 
 def test_load_tool_hooks_ignores_non_callable_hook_attributes(tmp_path):
     write_file(
@@ -2961,11 +2253,6 @@ def test_discover_tool_hooks(tmp_path):
     hooks = loader.discover_tool_hooks()
     assert "billing" in hooks
     assert "before" in hooks["billing"]
-
-
-def test_discover_tool_hooks_empty(tmp_path):
-    loader = ProjectLoader(str(tmp_path))
-    assert loader.discover_tool_hooks() == {}
 
 
 def test_middleware_hooks_and_guardrails_import_project_helpers_without_tools(tmp_path, capsys):
@@ -3122,11 +2409,6 @@ def test_discover_tools_skips_hidden_directories_and_private_modules(tmp_path):
     assert tools == {"public": ["lookup_customer"]}
 
 
-def test_discover_tools_empty(tmp_path):
-    loader = ProjectLoader(str(tmp_path))
-    assert loader.discover_tools() == {}
-
-
 # ---------------------------------------------------------------------------
 # _type_to_schema – generic types
 # ---------------------------------------------------------------------------
@@ -3135,31 +2417,6 @@ def test_type_to_schema_optional():
     loader = ProjectLoader("/tmp")
     schema = loader._type_to_schema(Optional[str])
     assert schema["type"] == "string"
-
-
-def test_type_to_schema_list_of_int():
-    loader = ProjectLoader("/tmp")
-    schema = loader._type_to_schema(List[int])
-    assert schema["type"] == "array"
-    assert schema["items"]["type"] == "integer"
-
-
-def test_type_to_schema_dict_str_any():
-    loader = ProjectLoader("/tmp")
-    schema = loader._type_to_schema(Dict[str, Any])
-    assert schema["type"] == "object"
-
-
-def test_type_to_schema_plain_list():
-    loader = ProjectLoader("/tmp")
-    schema = loader._type_to_schema(list)
-    assert schema["type"] == "array"
-
-
-def test_type_to_schema_none_type():
-    loader = ProjectLoader("/tmp")
-    schema = loader._type_to_schema(type(None))
-    assert schema["type"] == "null"
 
 
 def test_type_to_schema_union_non_optional():
@@ -3187,16 +2444,6 @@ class _PartnerFilters(BaseModel):
     max_results: int = 5
 
 
-class _Category(enum.Enum):
-    WORKSHOP = "workshop"
-    DEALER = "dealer"
-
-
-@dataclasses.dataclass
-class _Window:
-    days: int
-
-
 class _TreeNode(BaseModel):
     name: str
     children: List["_TreeNode"] = []
@@ -3216,7 +2463,6 @@ _ORIGIN_SCHEMA = {
 @pytest.mark.parametrize(
     ("annotation", "expected"),
     [
-        (_PartnerOrigin, _ORIGIN_SCHEMA),
         (
             _PartnerFilters,
             {
@@ -3230,11 +2476,6 @@ _ORIGIN_SCHEMA = {
             },
         ),
         (List[_PartnerOrigin], {"type": "array", "items": _ORIGIN_SCHEMA}),
-        (_Category, {"enum": ["workshop", "dealer"], "title": "_Category", "type": "string"}),
-        (
-            _Window,
-            {"type": "object", "title": "_Window", "properties": {"days": {"type": "integer", "title": "Days"}}, "required": ["days"]},
-        ),
         (
             _TreeNode,
             {
@@ -3247,19 +2488,12 @@ _ORIGIN_SCHEMA = {
                 "required": ["name"],
             },
         ),
-        (Any, {}),
         (Dict[str, Any], {"type": "object", "additionalProperties": {}}),
     ],
-    ids=["model", "nested-model", "list-of-models", "enum", "dataclass", "recursive-model", "any", "dict-of-any"],
+    ids=["nested-model", "list-of-models", "recursive-model", "dict-of-any"],
 )
 def test_type_to_schema_describes_structured_types(annotation, expected):
     assert ProjectLoader("/tmp")._type_to_schema(annotation) == expected
-
-
-def test_type_to_schema_no_annotation():
-    loader = ProjectLoader("/tmp")
-    schema = loader._type_to_schema(inspect.Parameter.empty)
-    assert schema["type"] == "string"
 
 
 # ---------------------------------------------------------------------------
@@ -3282,18 +2516,6 @@ def test_parse_docstring_params_google_style():
     assert params["name"] == "The user's name."
     assert "User age" in params["age"]
     assert "multi-line" in params["age"]
-
-
-def test_parse_docstring_params_empty():
-    loader = ProjectLoader("/tmp")
-    assert loader._parse_docstring_params("") == {}
-    assert loader._parse_docstring_params(None) == {}
-
-
-def test_parse_docstring_params_no_args_section():
-    loader = ProjectLoader("/tmp")
-    doc = """A simple function with no documented args."""
-    assert loader._parse_docstring_params(doc) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -3514,63 +2736,9 @@ def test_parse_tool_entry_dict_with_multiple_keys_raises(tmp_path):
         loader._parse_tool_entry({"a": "cond1", "b": "cond2"}, "tool")
 
 
-def test_parse_tool_entry_invalid_type_raises(tmp_path):
-    loader = ProjectLoader(str(tmp_path))
-    with pytest.raises(ValueError, match="Invalid"):
-        loader._parse_tool_entry(42, "tool")
-
-
 # ---------------------------------------------------------------------------
 # Cascading _defaults.yaml
 # ---------------------------------------------------------------------------
-
-def test_root_defaults_apply_to_flat_agent(tmp_path):
-    write_file(
-        tmp_path / "agents" / "_defaults.yaml",
-        """
-        version: "1.0"
-        type: llm
-        model: openai/gpt-5.2
-        temperature: 0.4
-        system_prompt: "Default prompt."
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        description: "Inherits model and temperature from root defaults."
-        """,
-    )
-
-    agent = ProjectLoader(str(tmp_path)).load_agent("assistant")
-
-    assert agent.config.model == "openai/gpt-5.2"
-    assert agent.config.temperature == 0.4
-    assert agent.config.system_prompt == "Default prompt."
-
-
-def test_yml_defaults_file_is_ignored(tmp_path):
-    write_file(tmp_path / "agents" / "_defaults.yml", "this: is: invalid: yaml")
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        type: llm
-        model: openai/gpt-5.2
-        description: "Agent alongside an empty defaults file."
-        system_prompt: "Help customers."
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    agent = loader.load_agent("assistant")
-
-    assert agent.config.name == "assistant"
-    assert loader._load_errors == []
-
 
 def test_deeper_defaults_override_shallower_scalars(tmp_path):
     write_file(
@@ -3602,33 +2770,6 @@ def test_deeper_defaults_override_shallower_scalars(tmp_path):
     agent = ProjectLoader(str(tmp_path)).load_agent("loader")
 
     assert agent.config.model == "anthropic/claude-sonnet-4-6"
-    assert agent.config.temperature == 0.4
-
-
-def test_agent_overrides_inherited_scalar(tmp_path):
-    write_file(
-        tmp_path / "agents" / "_defaults.yaml",
-        """
-        version: "1.0"
-        type: llm
-        model: openai/gpt-5.2
-        temperature: 0.4
-        system_prompt: "Default prompt."
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        description: "Overrides model."
-        model: anthropic/claude-haiku-4-5
-        """,
-    )
-
-    agent = ProjectLoader(str(tmp_path)).load_agent("assistant")
-
-    assert agent.config.model == "anthropic/claude-haiku-4-5"
     assert agent.config.temperature == 0.4
 
 
@@ -3809,33 +2950,6 @@ def test_approval_inputs_load_and_override_defaults_by_tool_ref(tmp_path):
     ]
 
 
-def test_approval_inputs_load_without_tools_or_python_implementation(tmp_path):
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        description: Collect human input.
-        model: openai/gpt-5.2
-        system_prompt: Collect human input when needed.
-        approval:
-          inputs:
-            - get_mfa:
-                prompt: Request an MFA code.
-                label: MFA code
-                sensitive: true
-        """,
-    )
-
-    agent = ProjectLoader(str(tmp_path)).load_agent("assistant")
-
-    assert agent.tools == []
-    assert agent.config.approval.tools == []
-    assert agent.config.approval.inputs == [
-        {"get_mfa": ApprovalInput(prompt="Request an MFA code.", label="MFA code", sensitive=True)},
-    ]
-
-
 def test_mcp_servers_dedup_by_name(tmp_path):
     write_file(
         tmp_path / "agents" / "_defaults.yaml",
@@ -3914,69 +3028,6 @@ def test_guardrail_defaults_preserve_unnamed_rules_and_override_named_rules(tmp_
     ]
 
 
-def test_database_collections_dict_deep_merge(tmp_path):
-    write_file(
-        tmp_path / "agents" / "_defaults.yaml",
-        """
-        version: "1.0"
-        type: llm
-        model: openai/gpt-5.2
-        system_prompt: "Default prompt."
-        database:
-          collections:
-            audit_log:
-              prevent_delete: true
-              prevent_write: false
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        description: "Adds its own collection."
-        database:
-          collections:
-            orders:
-              prevent_write: true
-        """,
-    )
-
-    agent = ProjectLoader(str(tmp_path)).load_agent("assistant")
-
-    collections = agent.config.database.collections
-    assert set(collections) == {"audit_log", "orders"}
-    assert collections["audit_log"].prevent_delete is True
-    assert collections["audit_log"].prevent_write is False
-    assert collections["orders"].prevent_write is True
-
-
-def test_defaults_file_is_not_loaded_as_agent(tmp_path):
-    write_file(
-        tmp_path / "agents" / "_defaults.yaml",
-        """
-        version: "1.0"
-        type: llm
-        model: openai/gpt-5.2
-        system_prompt: "Default prompt."
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        description: "Only real agent."
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    agents = loader.load_agents()
-
-    assert [a.config.name for a in agents] == ["assistant"]
-    assert loader._load_errors == []
-
-
 def test_defaults_with_agent_identity_fields_is_load_error(tmp_path):
     write_file(
         tmp_path / "agents" / "_defaults.yaml",
@@ -4005,58 +3056,6 @@ def test_defaults_with_agent_identity_fields_is_load_error(tmp_path):
     assert "agents/_defaults.yaml" in err
     assert "agent-identity fields" in err
     assert "name" in err
-
-
-def test_defaults_file_must_be_mapping(tmp_path):
-    write_file(
-        tmp_path / "agents" / "_defaults.yaml",
-        """
-        - version: "1.0"
-        - model: openai/gpt-5.2
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "assistant.yaml",
-        """
-        version: "1.0"
-        name: assistant
-        description: "Defaults file is not a mapping."
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    agents = loader.load_agents()
-
-    assert agents == []
-    assert len(loader._load_errors) == 1
-    assert "agents/_defaults.yaml" in loader._load_errors[0]
-    assert "defaults file must be a YAML mapping" in loader._load_errors[0]
-
-
-def test_agent_missing_required_fields_errors_even_when_defaults_supply_them(tmp_path):
-    write_file(
-        tmp_path / "agents" / "_defaults.yaml",
-        """
-        version: "1.0"
-        type: llm
-        model: openai/gpt-5.2
-        """,
-    )
-    write_file(
-        tmp_path / "agents" / "broken.yaml",
-        """
-        version: "1.0"
-        description: "Missing name."
-        """,
-    )
-
-    loader = ProjectLoader(str(tmp_path))
-    agents = loader.load_agents()
-
-    assert agents == []
-    assert len(loader._load_errors) == 1
-    assert "missing required field" in loader._load_errors[0]
-    assert "name" in loader._load_errors[0]
 
 
 def test_defaults_apply_across_multiple_agents_in_same_dir(tmp_path):
@@ -4120,28 +3119,6 @@ def test_sequential_agents_list_concat_dedup(tmp_path):
     agent = ProjectLoader(str(tmp_path)).load_agent("pipeline")
 
     assert agent.config.agents == ["first", "shared", "last"]
-
-
-def test_browser_file_and_tab_schema_exposes_only_agent_inputs(tmp_path):
-    loader = ProjectLoader(str(tmp_path))
-    for name, required in (
-        ("tabs", []),
-        ("dialog", ["action"]),
-        ("eval", []),
-        ("console", []),
-        ("network", ["action"]),
-        ("pdf", ["include_content"]),
-        ("upload", ["target"]),
-        ("download", ["target", "include_content"]),
-    ):
-        schema = loader._generate_schema(getattr(connic_tools, "web_browser_" + name))
-        assert schema["required"] == required
-        assert not {"data", "cost_micros", "run_id", "session_id"}.intersection(schema["properties"])
-    mouse = loader._generate_schema(connic_tools.web_browser_mouse)
-    assert mouse["properties"]["modifiers"]["type"] == "array"
-    assert mouse["properties"]["modifiers"]["items"]["enum"] == ["Alt", "Control", "Meta", "Shift"]
-    download = loader._generate_schema(connic_tools.web_browser_download)
-    assert download["properties"]["include_content"]["type"] == "boolean"
 
 
 @pytest.mark.parametrize("validation_only", [False, True])

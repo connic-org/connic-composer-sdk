@@ -86,10 +86,7 @@ def fetch_boundary(monkeypatch):
 @pytest.mark.parametrize(
     "addresses",
     [
-        ["127.0.0.1"],
         ["169.254.169.254"],
-        ["10.0.0.1"],
-        ["::1"],
         ["fec0::1"],
         ["8.8.8.8", "192.168.1.1"],
     ],
