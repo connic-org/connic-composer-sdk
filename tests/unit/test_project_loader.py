@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from pathlib import Path
 from textwrap import dedent
 from typing import Any, Dict, List, Optional, Union
 
@@ -2407,6 +2408,60 @@ def test_discover_tools_skips_hidden_directories_and_private_modules(tmp_path):
     tools = ProjectLoader(str(tmp_path)).discover_tools()
 
     assert tools == {"public": ["lookup_customer"]}
+
+
+def test_load_agents_scans_tools_directory_once(tmp_path, monkeypatch):
+    write_file(
+        tmp_path / "tools" / "billing.py",
+        """
+        def create_invoice(amount: int) -> dict:
+            return {"amount": amount}
+
+        def refund(invoice_id: str) -> dict:
+            return {"invoice_id": invoice_id}
+        """,
+    )
+    write_file(
+        tmp_path / "tools" / "crm" / "contacts.py",
+        """
+        def find_contact(email: str) -> dict:
+            return {"email": email}
+        """,
+    )
+    for name in ("sales", "support"):
+        write_file(
+            tmp_path / "agents" / f"{name}.yaml",
+            f"""
+            version: "1.0"
+            name: {name}
+            type: llm
+            model: openai/gpt-5.2
+            description: "Customer agent"
+            system_prompt: "Help the customer."
+            tools:
+              - billing.create_invoice
+              - billing.refund
+              - crm.contacts.find_contact
+            """,
+        )
+    scans = []
+    rglob = Path.rglob
+
+    def counting_rglob(self, *args, **kwargs):
+        scans.append(self)
+        return rglob(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "rglob", counting_rglob)
+    loader = ProjectLoader(str(tmp_path), validation_only=True)
+
+    agents = loader.load_agents()
+
+    assert loader._load_errors == []
+    assert [[tool.name for tool in agent.tools] for agent in agents] == [
+        ["create_invoice", "refund", "find_contact"],
+        ["create_invoice", "refund", "find_contact"],
+    ]
+    assert scans.count(loader.tools_dir) == 1
 
 
 # ---------------------------------------------------------------------------

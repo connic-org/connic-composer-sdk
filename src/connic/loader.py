@@ -256,6 +256,8 @@ class ProjectLoader:
         # Cache for loaded modules to avoid reloading
         self._loaded_modules: Dict[str, Any] = {}
         self._runtime_tool_modules: Dict[str, Any] = {}
+        # Index of tool module names to paths, built on first use
+        self._tool_modules: Optional[Dict[str, Path]] = None
         # Cache for loaded middlewares
         self._loaded_middlewares: Dict[str, Optional[Middleware]] = {}
         # Cache for loaded schemas
@@ -1909,10 +1911,12 @@ class ProjectLoader:
 
     def _discover_tool_modules(self) -> Dict[str, Path]:
         """Build an index of exact tool module names to paths."""
-        return {
-            self._tool_module_name_from_path(tool_file): tool_file
-            for tool_file in self._discover_tool_files()
-        }
+        if self._tool_modules is None:
+            self._tool_modules = {
+                self._tool_module_name_from_path(tool_file): tool_file
+                for tool_file in self._discover_tool_files()
+            }
+        return self._tool_modules
 
     def _resolve_tool_module_name(self, module_name: str) -> str:
         """Resolve a tool module reference to its exact dotted module name."""
