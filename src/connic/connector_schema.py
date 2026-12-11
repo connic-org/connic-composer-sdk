@@ -123,7 +123,7 @@ _MODE_WHEN_OMITTED = {"twilio": "sync", "telnyx": "sync", "sip": "sync"}
 CONNECTION_TYPES = frozenset({
     "kafka", "sqs", "s3", "postgres", "email", "twilio", "twilio_messaging", "telnyx", "telnyx_messaging", "slack", "github",
     "outlook", "rabbitmq", "mqtt", "azure_service_bus", "jira", "linear", "shopify", "pipedrive", "teams", "gmail", "google_sheets",
-    "google_pubsub", "gitlab", "whatsapp", "notion", "stripe", "telegram", "connic",
+    "google_pubsub", "gitlab", "whatsapp", "instagram", "notion", "stripe", "telegram", "connic",
 })
 # Types whose Bridge belongs to their Connection; a connector-level bridge is deprecated until April 30, 2027.
 CONNECTION_BRIDGE_TYPES = frozenset({"kafka", "sqs", "s3", "postgres", "email", "rabbitmq", "mqtt"})
@@ -151,6 +151,7 @@ GENERATED_FIELDS: Dict[str, frozenset[str]] = {
     "pipedrive": frozenset({"webhook_id", "webhook_password"}),
     "google_pubsub": frozenset({"push_endpoint"}),
     "whatsapp": frozenset({"webhook_url", "display_phone_number"}),
+    "instagram": frozenset({"account_id", "username", "subscribed_fields"}),
 }
 
 # Config keys that have a dedicated place in the file.

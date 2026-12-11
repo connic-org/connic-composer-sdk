@@ -246,6 +246,9 @@ CONFIG_FIELDS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "phone_number_id": {"type": "text", "required": True},
         "to": {"type": "text", "level": "result"},
     },
+    "instagram": {
+        "account": {"type": "text", "required": True},
+    },
     "connic": {
         "events": {
             "type": "textarea", "required": True, "default": "run_finished",
@@ -307,6 +310,7 @@ CONNECTOR_SECTIONS: Dict[str, tuple[str, ...]] = {
     "google_sheets": _TRIGGERS_AND_RESULTS,
     "google_pubsub": _TRIGGERS_AND_RESULTS,
     "whatsapp": _TRIGGERS_AND_RESULTS,
+    "instagram": _TRIGGERS_AND_RESULTS,
     "connic": _TRIGGERS,
 }
 
@@ -370,6 +374,7 @@ CONNECTION_FIELDS: Dict[str, frozenset[str]] = {
     "google_sheets": frozenset({"service_account_key"}),
     "google_pubsub": frozenset({"service_account_key"}),
     "whatsapp": frozenset({"app_id", "app_secret", "access_token", "waba_id", "verify_token"}),
+    "instagram": frozenset({"app_secret", "access_token", "webhook_url", "verify_token"}),
     "telegram": frozenset({"bot_token"}),
     # connic Connections are set up in the dashboard, which stores the permissions they grant.
     "connic": frozenset({"permissions"}),
@@ -386,7 +391,7 @@ INLINE_CONNECTION_FIELDS: Dict[str, frozenset[str]] = {"telegram": frozenset({"b
 # Types whose events can carry files, so their triggers can set files_required.
 FILE_TYPES = frozenset({
     "http", "mcp", "websocket", "email", "s3", "kafka", "sqs", "telegram", "twilio_messaging", "telnyx_messaging",
-    "outlook", "rabbitmq", "mqtt", "azure_service_bus", "gmail", "whatsapp",
+    "outlook", "rabbitmq", "mqtt", "azure_service_bus", "gmail", "whatsapp", "instagram",
 })
 
 
@@ -467,6 +472,16 @@ TOOL_OPERATIONS: Dict[str, frozenset[str]] = {
         "update_range", "set_formulas", "clear_range", "add_sheet",
     }),
     "http": frozenset({"send"}),
+    "instagram": frozenset({
+        "send_message", "send_reaction", "send_sender_action", "send_private_reply", "list_conversations",
+        "list_messages", "get_message", "get_user_profile", "get_ice_breakers", "set_ice_breakers",
+        "delete_ice_breakers", "get_persistent_menu", "set_persistent_menu", "delete_persistent_menu", "get_account",
+        "list_media", "list_stories", "list_tagged_media", "get_media", "set_comments_enabled", "list_comments",
+        "get_comment", "list_comment_replies", "create_comment", "reply_to_comment", "hide_comment", "delete_comment",
+        "get_mentioned_media", "get_mentioned_comment", "reply_to_mention", "create_media_container",
+        "get_container_status", "publish_media", "get_publishing_limit", "get_account_insights", "get_media_insights",
+        "search_hashtag", "list_hashtag_media", "list_recently_searched_hashtags",
+    }),
     "jira": frozenset({
         "add_comment", "create_issue", "get_issue", "search_issues", "list_comments", "list_transitions",
         "get_changelog", "find_assignable_users", "get_edit_meta", "transition_issue", "assign_issue", "update_fields",

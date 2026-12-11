@@ -50,6 +50,7 @@ SEND_TOOLS = {
     "telnyx_messaging": "send_message",
     "twilio_messaging": "send_message",
     "whatsapp": "send_message",
+    "instagram": "send_message",
 }
 
 
