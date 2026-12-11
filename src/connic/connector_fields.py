@@ -30,6 +30,9 @@ _VOICE_FIELDS = {
     "hold_audio_path": {"type": "text", "level": "trigger"},
 }
 
+# WhatsApp numbers the business also uses in the WhatsApp Business app: "all" adds its replies as runs.
+_WHATSAPP_EVENT_TYPES = {"type": "select", "default": "messages", "options": ["messages", "all"], "level": "trigger"}
+
 # connectors/*.yaml groups the rate limit fields under one ``rate_limit`` block.
 RATE_LIMIT_BLOCK = {
     "total": "rate_limit_per_minute",
@@ -161,6 +164,7 @@ CONFIG_FIELDS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "channel": {"type": "select", "required": True, "default": "sms", "options": ["sms", "whatsapp", "rcs"]},
         "sender": {"type": "text", "required": True},
         "whatsapp_profile_id": {"type": "text", "show_when": {"channel": ["whatsapp"]}},
+        "event_types": {**_WHATSAPP_EVENT_TYPES, "show_when": {"channel": ["whatsapp"]}},
         "to": {"type": "text", "level": "result"},
         "whatsapp_template": {"type": "textarea", "show_when": {"channel": ["whatsapp"]}, "level": "result"},
     },
@@ -244,6 +248,7 @@ CONFIG_FIELDS: Dict[str, Dict[str, Dict[str, Any]]] = {
     },
     "whatsapp": {
         "phone_number_id": {"type": "text", "required": True},
+        "event_types": _WHATSAPP_EVENT_TYPES,
         "to": {"type": "text", "level": "result"},
     },
     "instagram": {
