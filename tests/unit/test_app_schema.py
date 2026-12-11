@@ -185,6 +185,32 @@ def test_instances_only_and_embed_origins_are_checked(data, message):
         AppFile.model_validate(data)
 
 
+def test_allowed_ips_are_normalized_and_an_environment_can_drop_them():
+    parsed = AppFile.model_validate({
+        "key": "reports",
+        "instances_only": True,
+        "allowed_ips": ["203.0.113.5", " 2001:DB8::/48 "],
+        "environments": {"Staging": {"allowed_ips": None}, "Production": {}},
+    })
+
+    assert parsed.for_environment("Production")["allowed_ips"] == ["203.0.113.5/32", "2001:db8::/48"]
+    assert parsed.for_environment("Staging")["allowed_ips"] is None
+
+
+@pytest.mark.parametrize(
+    "allowed_ips, message",
+    [
+        ([], "allowed_ips must list at least one address; omit it to allow every address"),
+        (["office"], "allowed_ips: 'office' isn't an IP address or a range such as 203.0.113.0/24"),
+        (["10.0.0.5/24"], r"allowed_ips: '10.0.0.5/24' has host bits set; use 10.0.0.0/24"),
+        (["203.0.113.5", "203.0.113.5/32"], r"allowed_ips: '203.0.113.5/32' is listed twice"),
+    ],
+)
+def test_allowed_ips_are_checked(allowed_ips, message):
+    with pytest.raises(ValidationError, match=message):
+        AppFile.model_validate({"key": "reports", "instances_only": True, "allowed_ips": allowed_ips})
+
+
 def test_node_version_accepts_numbers_and_output_is_normalized():
     parsed = app(build={"command": "npm run build", "output": "./build/client/", "node": 22})
 

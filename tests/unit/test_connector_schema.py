@@ -115,6 +115,7 @@ def test_new_shape_file_validates_and_normalizes():
         type="telegram",
         name="Support bot",
         connection="support-bot",
+        allowed_ips=["149.154.160.0/20", "2001:67C:4E8::/48"],
         triggers=[{"agent": "order-processor", "allowed_user_ids": ["123456789"], "files_required": True}],
         results=[
             "order-processor",
@@ -129,6 +130,7 @@ def test_new_shape_file_validates_and_normalizes():
         "connection": "support-bot",
         "bridge": None,
         "domain": None,
+        "allowed_ips": ["149.154.160.0/20", "2001:67c:4e8::/48"],
         "config": {},
         "triggers": [{"agent": "order-processor", "settings": {"allowed_user_ids": ["123456789"]}, "files_required": True}],
         "results": [
@@ -200,6 +202,7 @@ def test_dev_environments_get_the_dev_overrides_unless_environments_names_them()
         ({"type": "cron", "connection": "orders-kafka"}, "cron connectors don't use a connection"),
         ({"type": "cron", "bridge": "cluster"}, "cron connectors don't support a bridge"),
         ({"type": "cron", "domain": "hooks.example.com"}, "cron connectors don't support a custom domain"),
+        ({"type": "cron", "allowed_ips": ["203.0.113.0/24"]}, "cron connectors have no endpoint that allowed_ips could limit"),
         ({"type": "cron", "config": {"prompt": "${context.user}"}}, "is not a variable reference"),
         ({"type": "cron", "config": {"prompt": "${TOPIC"}}, "unterminated '${' variable reference"),
         ({"type": "cron", "name": "Orders ${ENV}"}, "name can't use ${...}"),

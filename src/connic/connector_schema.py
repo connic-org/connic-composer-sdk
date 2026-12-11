@@ -27,9 +27,9 @@ Example::
 
 Voice numbers (twilio, telnyx, sip) answer calls with the one voice agent
 under ``triggers`` and dial out for the voice agents under ``calls``. An
-override may set ``name``, ``connection``, ``bridge``, ``domain`` and
-``config``, which merges into the file's, and ``triggers``, ``results`` and
-``calls``, which replace the file's.
+override may set ``name``, ``connection``, ``bridge``, ``domain``,
+``allowed_ips`` and ``config``, which merges into the file's, and ``triggers``,
+``results`` and ``calls``, which replace the file's.
 
 Until April 30, 2027 a file may still use the old shape, ``mode`` plus
 ``agents``; it's converted to the new one and ``deprecations()`` says how to
@@ -50,6 +50,7 @@ one shape, whichever shape its file uses::
         "connection": str | None,
         "bridge": str | None,
         "domain": str | None,
+        "allowed_ips": [str] | None,  # normalized CIDR ranges; None allows every address
         "config": {...},          # connector settings as written, ${VAR} unresolved
         "triggers": [{"agent": str, "settings": {...}, "files_required": bool}],
         "results": [{"agent": str, "settings": {...}, "source": [str] | None}],
@@ -67,10 +68,11 @@ settings of actions are the result settings of their old outbound file.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from ipaddress import ip_network
+from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from .connector_fields import (
     CONFIG_FIELDS,
@@ -181,6 +183,33 @@ def _check_variables(value: Any, label: str) -> None:
     elif isinstance(value, list):
         for index, item in enumerate(value):
             _check_variables(item, f"{label}[{index}]")
+
+
+def check_allowed_ips(values: List[str]) -> List[str]:
+    """IP addresses and ranges in CIDR notation, normalized; a single address becomes a /32 or /128 range."""
+    if not values:
+        raise ValueError("allowed_ips must list at least one address; omit it to allow every address")
+    networks: List[str] = []
+    for value in values:
+        text = value.strip()
+        try:
+            network = str(ip_network(text))
+        except ValueError:
+            try:
+                network = str(ip_network(text, strict=False))
+            except ValueError:
+                raise ValueError(
+                    f"allowed_ips: '{value}' isn't an IP address or a range such as 203.0.113.0/24"
+                ) from None
+            raise ValueError(f"allowed_ips: '{value}' has host bits set; use {network}") from None
+        if network in networks:
+            raise ValueError(f"allowed_ips: '{value}' is listed twice")
+        networks.append(network)
+    return networks
+
+
+MAX_ALLOWED_IPS = 100
+AllowedIps = Annotated[List[str], Field(max_length=MAX_ALLOWED_IPS), AfterValidator(check_allowed_ips)]
 
 
 def _reject_variables(value: Optional[str], label: str) -> None:
@@ -332,6 +361,7 @@ class ConnectorOverride(BaseModel):
     connection: Optional[str] = Field(default=None, min_length=1)
     bridge: Optional[str] = Field(default=None, min_length=1)
     domain: Optional[str] = Field(default=None, min_length=1)
+    allowed_ips: Optional[AllowedIps] = None
     config: Dict[str, Any] = Field(default_factory=dict)
     triggers: Optional[List[Trigger]] = None
     results: Optional[List[Result]] = None
@@ -360,6 +390,9 @@ class ConnectorFile(BaseModel):
     connection: Optional[str] = Field(default=None, min_length=1)
     bridge: Optional[str] = Field(default=None, min_length=1)
     domain: Optional[str] = Field(default=None, min_length=1)
+    allowed_ips: Optional[AllowedIps] = Field(
+        default=None, description="IP addresses and ranges that may call the connector. Omit to allow every address.",
+    )
     config: Dict[str, Any] = Field(default_factory=dict)
     triggers: List[Trigger] = Field(default_factory=list)
     results: List[Result] = Field(default_factory=list)
@@ -480,7 +513,9 @@ class ConnectorFile(BaseModel):
             raise ValueError(f"{self.type} connectors need a connection")
         if self.type not in CONNECTION_TYPES and spec["connection"] is not None:
             raise ValueError(f"{self.type} connectors don't use a connection")
-        check_routes(self.type, spec["config"], bridge=spec["bridge"], domain=spec["domain"])
+        check_routes(
+            self.type, spec["config"], bridge=spec["bridge"], domain=spec["domain"], allowed_ips=spec["allowed_ips"],
+        )
 
         generated = GENERATED_FIELDS.get(self.type, frozenset())
         for key in spec["config"]:
@@ -686,6 +721,7 @@ class ConnectorFile(BaseModel):
             "connection": pick("connection"),
             "bridge": pick("bridge"),
             "domain": pick("domain"),
+            "allowed_ips": pick("allowed_ips"),
         }
         if self.mode is not None:
             agents = override.agents if override.agents is not None else self.agents or []

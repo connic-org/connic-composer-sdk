@@ -316,6 +316,12 @@ CONNECTOR_SECTIONS: Dict[str, tuple[str, ...]] = {
 
 # Types with an endpoint, which can serve it on a custom domain.
 DOMAIN_TYPES = frozenset({"http", "mcp", "s3", "stripe", "websocket"})
+# Types with an endpoint of their own or of their Connection, which allowed_ips can limit to some addresses.
+ALLOWED_IPS_TYPES = frozenset({
+    "http", "mcp", "s3", "stripe", "websocket", "telegram", "slack", "github", "jira", "google_pubsub", "linear",
+    "notion", "shopify", "gitlab", "pipedrive", "teams", "twilio", "twilio_messaging", "telnyx", "telnyx_messaging",
+    "whatsapp", "instagram", "sip",
+})
 BRIDGE_TYPES = frozenset({"http", "kafka", "sqs", "s3", "postgres", "email", "rabbitmq", "mqtt"})
 
 _AWS =frozenset({"aws_access_key_id", "aws_secret_access_key", "endpoint_url", "bridge_id"})
@@ -589,9 +595,18 @@ TOOL_OPERATIONS: Dict[str, frozenset[str]] = {
 _CRON_MACROS = frozenset({"@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"})
 
 
-def check_routes(connector_type: str, config: Dict[str, Any], *, bridge: Optional[str], domain: Optional[str]) -> None:
-    """Custom domains serve the endpoint of the types that have one; an http connector uses a bridge only to reach
-    its outbound_url."""
+def check_routes(
+    connector_type: str,
+    config: Dict[str, Any],
+    *,
+    bridge: Optional[str],
+    domain: Optional[str],
+    allowed_ips: Optional[List[str]] = None,
+) -> None:
+    """Custom domains serve and allowed_ips limit the endpoint of the types that have one; an http connector uses
+    a bridge only to reach its outbound_url."""
+    if allowed_ips and connector_type not in ALLOWED_IPS_TYPES:
+        raise ValueError(f"{connector_type} connectors have no endpoint that allowed_ips could limit")
     if bridge is not None:
         if connector_type not in BRIDGE_TYPES:
             raise ValueError(f"{connector_type} connectors don't support a bridge")

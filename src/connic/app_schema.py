@@ -20,6 +20,7 @@ Example::
       - support-chat
     embed:                            # sites that may show the app in an iframe
       origins: [https://app.example.com]
+    allowed_ips: [203.0.113.0/24]     # addresses that may open the app; omit to manage in the dashboard
     lookups:                          # documents resolved once per request
       member:
         collection: members
@@ -67,7 +68,7 @@ from typing import AbstractSet, Annotated, Any, Dict, List, Literal, Optional, T
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
-from .connector_schema import CONNECTOR_KEY_PATTERN, DEV, _check_variables
+from .connector_schema import CONNECTOR_KEY_PATTERN, DEV, AllowedIps, _check_variables
 
 APP_KEY_PATTERN = CONNECTOR_KEY_PATTERN
 NODE_VERSIONS = ("22", "24")
@@ -522,6 +523,7 @@ class AppOverride(BaseModel):
     domain: Optional[str] = Field(default=None, min_length=1)
     content_security_policy: Optional[str] = Field(default=None, min_length=1, max_length=4000)
     embed: Optional[AppEmbed] = None
+    allowed_ips: Optional[AllowedIps] = None
     lookups: Optional[Dict[str, AppLookup]] = None
     access: Optional[AppAccess] = None
 
@@ -546,6 +548,9 @@ class AppFile(BaseModel):
     )
     embed: Optional[AppEmbed] = Field(
         default=None, description="Sites that may show the app in an iframe. Omit to manage them in the dashboard.",
+    )
+    allowed_ips: Optional[AllowedIps] = Field(
+        default=None, description="IP addresses and ranges that may open the app. Omit to manage them in the dashboard.",
     )
     lookups: Optional[Dict[str, AppLookup]] = Field(
         default=None, description="Documents resolved once per request, available to access rules by name.",
@@ -651,6 +656,7 @@ class AppFile(BaseModel):
             "domain": pick("domain"),
             "content_security_policy": pick("content_security_policy"),
             "embed": pick("embed"),
+            "allowed_ips": pick("allowed_ips"),
             "lookups": pick("lookups"),
             "access": pick("access"),
         }
