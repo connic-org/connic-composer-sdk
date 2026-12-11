@@ -57,7 +57,7 @@ from .core import (
 )
 from .loader import ProjectLoader
 
-__version__ = "0.1.74"
+__version__ = "0.1.75"
 
 __all__ = [
     "AbortTool",
