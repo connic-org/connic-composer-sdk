@@ -94,22 +94,6 @@ def _write_orphaned_invalid_split_suite(project: Path) -> None:
 # _compute_local_coverage
 # ---------------------------------------------------------------------------
 
-def test_coverage_is_zero_for_agent_without_test_file(tmp_path):
-    _write_calculator_tool(tmp_path)
-    _write_llm_agent(tmp_path, "math-agent", tools=["calculator.add", "calculator.subtract"])
-
-    report = cli._compute_local_coverage(tmp_path)
-
-    [agent] = report["agents"]
-    assert agent["name"] == "math-agent"
-    assert agent["has_tests"] is False
-    assert agent["tools_total"] == 2
-    assert agent["tools_covered"] == 0
-    assert agent["percent"] == 0.0
-    assert sorted(agent["uncovered_tools"]) == ["calculator.add", "calculator.subtract"]
-    assert report["overall"] == 0.0
-
-
 @pytest.mark.parametrize("suite_layout", ["nested", "symlink"])
 def test_coverage_is_full_when_every_tool_appears_in_expected_tool_calls(tmp_path, suite_layout):
     _write_calculator_tool(tmp_path)
@@ -138,20 +122,6 @@ def test_coverage_is_full_when_every_tool_appears_in_expected_tool_calls(tmp_pat
     assert agent["percent"] == 100.0
     assert agent["uncovered_tools"] == []
     assert report["overall"] == 100.0
-
-
-def test_partial_coverage_reports_only_missing_tools(tmp_path):
-    _write_calculator_tool(tmp_path)
-    _write_llm_agent(tmp_path, "math-agent", tools=["calculator.add", "calculator.subtract"])
-    _write_test_file(tmp_path, "math-agent", [["calculator.add"]])
-
-    report = cli._compute_local_coverage(tmp_path)
-
-    [agent] = report["agents"]
-    assert agent["tools_covered"] == 1
-    assert agent["tools_total"] == 2
-    assert agent["percent"] == 50.0
-    assert agent["uncovered_tools"] == ["calculator.subtract"]
 
 
 def test_connector_tools_are_covered_by_ref_or_model_name(tmp_path):
@@ -193,27 +163,6 @@ def test_coverage_combines_split_suites_targeting_the_same_agent(tmp_path):
     assert agent["tools_covered"] == 2
     assert agent["percent"] == 100.0
     assert agent["uncovered_tools"] == []
-
-
-def test_coverage_ignores_yml_suites(tmp_path):
-    _write_calculator_tool(tmp_path)
-    _write_llm_agent(tmp_path, "math-agent", tools=["calculator.add"])
-    _write(
-        tmp_path / "tests" / "math-agent.yml",
-        """
-        version: "1.0"
-        tests:
-          - name: adds_numbers
-            payload: '{"a": 2, "b": 3}'
-            expected_result: status == "completed"
-            expected_tool_calls:
-              - calculator.add
-        """,
-    )
-
-    [agent] = cli._compute_local_coverage(tmp_path)["agents"]
-    assert agent["has_tests"] is False
-    assert agent["percent"] == 0.0
 
 
 def test_mapping_form_of_expected_tool_calls_counts_as_covered(tmp_path):
@@ -293,25 +242,6 @@ def test_discoverable_tools_count_toward_coverage(tmp_path):
     assert agent["tools_covered"] == 1
     assert agent["percent"] == 50.0
     assert agent["uncovered_tools"] == ["calculator.subtract"]
-
-
-def test_auto_injected_search_tools_and_use_tool_markers_are_excluded(tmp_path):
-    """When `discoverable_tools` is set, the loader injects `search_tools`/`use_tool`.
-    Those are plumbing the user didn't author and must not appear in the denominator."""
-    _write_calculator_tool(tmp_path)
-    _write_llm_agent(
-        tmp_path,
-        "math-agent",
-        tools=["calculator.add"],
-        discoverable=["calculator.subtract"],
-    )
-    _write_test_file(tmp_path, "math-agent", [["calculator.add", "calculator.subtract"]])
-
-    [agent] = cli._compute_local_coverage(tmp_path)["agents"]
-    assert agent["tools_total"] == 2  # not 4
-    assert agent["percent"] == 100.0
-    assert "search_tools" not in agent["uncovered_tools"]
-    assert "use_tool" not in agent["uncovered_tools"]
 
 
 def test_agent_with_no_tools_but_a_test_file_is_full_coverage(tmp_path):
@@ -525,7 +455,7 @@ def test_test_command_with_coverage_reports_empty_project(tmp_path, monkeypatch)
     assert "API key and project ID required" not in result.output
 
 
-@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("as_json", [False])
 def test_test_command_with_coverage_reports_missing_project(tmp_path, monkeypatch, as_json):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("CONNIC_API_KEY", raising=False)

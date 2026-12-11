@@ -8,13 +8,12 @@ from connic.core import (
     AgentConfig,
     ApprovalConfig,
     ApprovalInput,
-    CollectionPermissions,
+    ConcurrencyConfig,
     GuardrailRule,
     McpServerConfig,
-    NamespacePermissions,
+    RetryOptions,
     SessionConfig,
     Tool,
-    BUILTIN_GUARDRAIL_TYPES,
     model_choices,
 )
 
@@ -49,7 +48,7 @@ def test_keyed_session_keeps_key_and_ttl_with_optional_persistence(key):
     assert cfg.model_dump()["session"] == {"key": key, "ttl": 86400, "history": False, "files": True, "browser": True}
 
 
-@pytest.mark.parametrize("value", ["false", 0, "input.user_id"])
+@pytest.mark.parametrize("value", ["false"])
 def test_agent_session_rejects_non_boolean_shorthand(value):
     with pytest.raises(ValueError):
         AgentConfig(**_llm_agent(session=value))
@@ -212,6 +211,20 @@ def test_mcp_server_config_condition_and_optional():
         McpServerConfig(name="bad", url="https://mcp.example.com/mcp", condition="context.token !=")
 
 
+def test_mcp_server_config_credential():
+    cfg = McpServerConfig(
+        name="sisense",
+        url="https://sisense.example.com/mcp",
+        headers={"X-Tenant": "${TENANT}"},
+        credential={"name": "sisense", "user": "context.user.id", "connect_tool": True},
+    )
+    assert (cfg.credential.name, cfg.credential.user, cfg.credential.connect_tool) == ("sisense", "context.user.id", True)
+    assert McpServerConfig(name="srv", url="https://mcp.example.com/mcp").credential is None
+    assert McpServerConfig(
+        name="srv", url="https://mcp.example.com/mcp", credential={"name": "srv", "user": "context.user_id"},
+    ).credential.connect_tool is False
+
+
 def test_mcp_server_config_deprecated_oauth_becomes_credential():
     cfg = McpServerConfig(
         name="sisense", url="https://sisense.example.com/mcp",
@@ -233,6 +246,7 @@ def test_mcp_server_config_deprecated_oauth_becomes_credential():
         ([{"app": "reports"}, {"app": "reports"}], "app 'reports' is listed twice"),
         ([{"app": "reports", "user": "user.id"}], "apps\\[\\].user must be a context"),
         ([{"app": "reports", "condition": "context.role =="}], "Invalid condition syntax"),
+        ([{"app": "reports", "max_age_days": 0}], "max_age_days"),
         ([{"app": "../reports"}], "isn't an app key"),
     ],
 )
@@ -247,6 +261,13 @@ def test_agent_apps_need_an_llm_agent():
             version="1.0", name="pipeline", description="Runs steps", type="sequential",
             agents=["a"], apps=[{"app": "reports"}],
         )
+
+
+def test_agent_sandbox_block_enables_run_code_without_tool_code_mode():
+    sandbox = AgentConfig(**_llm_agent(sandbox={})).sandbox
+
+    assert sandbox.enabled is True
+    assert sandbox.tool_code_mode is False
 
 
 @pytest.mark.parametrize(
@@ -271,6 +292,15 @@ def test_mcp_server_config_credential_rejects_invalid_user_path(user):
         McpServerConfig(name="srv", url="https://mcp.example.com/mcp", credential={"name": "srv", "user": user})
 
 
+@pytest.mark.parametrize("credential", [
+    {"name": "Sisense", "user": "context.user_id"},
+    {"name": "sisense", "user": "context.user_id", "scopes": "read"},
+])
+def test_mcp_server_config_credential_rejects_invalid_fields(credential):
+    with pytest.raises(ValueError):
+        McpServerConfig(name="srv", url="https://mcp.example.com/mcp", credential=credential)
+
+
 def test_mcp_server_config_credential_rejects_authorization_header():
     with pytest.raises(ValueError, match="cannot set an Authorization header together with credential"):
         McpServerConfig(
@@ -284,6 +314,7 @@ def test_mcp_server_config_credential_rejects_authorization_header():
 @pytest.mark.parametrize("browser,error", [
     ({"passkeys": ["Insurer"]}, "Invalid passkey name 'Insurer'"),
     ({"passkeys": ["insurer", "insurer"]}, "more than once"),
+    ({"passkeys": [f"p{index}" for index in range(11)]}, "at most 10"),
 ])
 def test_agent_config_browser_rejects_invalid_passkeys(browser, error):
     with pytest.raises(ValueError, match=error):
@@ -313,18 +344,36 @@ def test_tool_execute_async_function():
     assert result == "Hello, World"
 
 
-def test_tool_execute_sync_runs_async_func():
-    async def async_double(n: int) -> int:
-        return n * 2
-
-    tool = Tool(name="double", func=async_double, is_async=True)
-    result = tool.execute_sync(n=7)
-    assert result == 14
-
-
 # ---------------------------------------------------------------------------
 # Other model instantiation smoke tests
 # ---------------------------------------------------------------------------
+
+
+def test_retry_options_defaults():
+    opts = RetryOptions()
+    assert opts.attempts == 3
+    assert opts.attempt_timeout == 120
+    assert opts.initial_delay == 10
+    assert opts.max_delay == 30
+    assert opts.rerun_middleware is False
+
+
+@pytest.mark.parametrize("attempt_timeout", [0, -1, float("inf"), float("nan")])
+def test_retry_options_reject_nonpositive_or_nonfinite_attempt_timeout(attempt_timeout):
+    with pytest.raises(ValueError):
+        RetryOptions(attempt_timeout=attempt_timeout)
+
+
+def test_concurrency_config_defaults():
+    cfg = ConcurrencyConfig(key="user_id")
+    assert cfg.on_conflict == "queue"
+
+
+def test_approval_config_defaults():
+    cfg = ApprovalConfig(tools=["db_delete"])
+    assert cfg.timeout == 3600
+    assert cfg.on_rejection == "fail"
+    assert cfg.inputs == []
 
 
 def test_approval_config_accepts_conditions_and_human_input():
@@ -375,6 +424,7 @@ def test_approval_input_params_generate_required_scalar_schema():
 @pytest.mark.parametrize("params", [
     [{"reason": "str", "account_email": "str"}],
     [{"reason": "str"}, {"reason": "int"}],
+    [{"reason": "string"}],
 ])
 def test_approval_input_rejects_invalid_params(params):
     with pytest.raises(ValueError):
@@ -397,6 +447,7 @@ def test_approval_tools_reject_invalid_entries(entry):
 
 @pytest.mark.parametrize("entry", [
     {"get_mfa": {"prompt": "   ", "label": "MFA code"}},
+    {"get_mfa": {"prompt": "Request an MFA code.", "label": "a" * 201}},
     {
         "get_mfa": {"prompt": "Request an MFA code.", "label": "MFA code"},
         "auth.other": {"prompt": "Request another code.", "label": "Other code"},
@@ -483,6 +534,7 @@ def test_agent_access_rules_see_user_context_session_and_lookups():
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
+        ({"access": {"runs": {"read": True}}}, "Extra inputs are not permitted"),
         ({"access": {"database": {"notes": {"read": "member.role == 'x'"}}}}, "access.database.notes.read: unknown name 'member'"),
         ({"access": {"files": {"uploads": {"write": "file.size < 1"}}}}, "access.files.uploads.write: 'file' isn't available here"),
         ({"access": {"database": {}}, "database": {"prevent_write": True}}, "Use access or the deprecated database, retrieval and files, not both"),

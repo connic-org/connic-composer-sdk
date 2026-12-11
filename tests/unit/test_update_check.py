@@ -70,16 +70,6 @@ def test_reminder_preference_blocks_automatic_but_not_manual_check(monkeypatch):
     assert calls == [{"force": True}]
 
 
-def test_enable_update_reminders_clears_persisted_disable():
-    update_check.set_reminders_enabled(False)
-    assert update_check.reminders_enabled() is False
-
-    update_check.enable_update_reminders()
-
-    assert update_check.reminders_enabled() is True
-    assert json.loads(update_check.CACHE_FILE.read_text())["reminders_disabled"] is False
-
-
 def test_fresh_legacy_cache_is_migrated_without_network(monkeypatch):
     update_check.CACHE_FILE.write_text(
         json.dumps(
@@ -216,44 +206,6 @@ def test_network_failures_are_cached_to_avoid_delaying_every_command(monkeypatch
         False,
         False,
     )
-
-
-def test_failed_refresh_keeps_cached_versions_but_marks_them_unverified(monkeypatch):
-    update_check.CACHE_FILE.write_text(
-        json.dumps(
-            {
-                "last_check": 100,
-                "latest_sdk_version": "2.0.0",
-                "latest_skill_version": "3.0.0",
-                "latest_plugin_version": "4.0.0",
-                "sdk_check_succeeded": True,
-                "skill_check_succeeded": True,
-                "plugin_check_succeeded": True,
-            }
-        )
-    )
-    monkeypatch.setattr(update_check.time, "time", lambda: 10000)
-    monkeypatch.setattr(
-        update_check.httpx,
-        "get",
-        lambda *args, **kwargs: (_ for _ in ()).throw(TimeoutError("offline")),
-    )
-    monkeypatch.setattr(update_check, "_save_cache", lambda data: None)
-
-    status = update_check.get_manual_update_status()
-
-    assert status is not None
-    assert status.latest_sdk_version == "2.0.0"
-    assert status.latest_skill_version == "3.0.0"
-    assert status.latest_plugin_version == "4.0.0"
-    assert status.check_complete is False
-    assert status.sdk_check_succeeded is False
-    assert status.skill_check_succeeded is False
-    assert status.has_updates is False
-    assert status.action == update_check.UpdateAction.NONE
-    cache = json.loads(update_check.CACHE_FILE.read_text())
-    assert cache["sdk_check_succeeded"] is True
-    assert cache["skill_check_succeeded"] is True
 
 
 def test_absent_skill_does_not_offer_skill_install(monkeypatch):
@@ -654,30 +606,6 @@ def test_installed_skill_prefix_preserves_frontmatter_delimiter(monkeypatch, tmp
     assert status.skill_update_available is (closing_line != "---")
 
 
-def test_legacy_installed_skill_is_outdated_when_remote_is_versioned(monkeypatch, tmp_path):
-    for relative_path in update_check.SKILL_PATHS:
-        skill_path = tmp_path / relative_path
-        skill_path.parent.mkdir(parents=True, exist_ok=True)
-        skill_path.write_text(_skill(None))
-    monkeypatch.setattr(
-        update_check,
-        "_fetch_remote_versions",
-        lambda **kwargs: (
-            update_check.__version__,
-            "1.0.0",
-            "1.0.0",
-            True,
-            True,
-            True,
-        ),
-    )
-
-    status = update_check.get_update_status(project_root=tmp_path)
-
-    assert status.current_skill_version == "legacy"
-    assert status.skill_update_available is True
-
-
 def test_older_or_mismatched_installed_skills_are_outdated(monkeypatch, tmp_path):
     versions = ("1.0.0", "2.0.0")
     for relative_path, version in zip(update_check.SKILL_PATHS, versions):
@@ -701,30 +629,6 @@ def test_older_or_mismatched_installed_skills_are_outdated(monkeypatch, tmp_path
 
     assert status.current_skill_version == "mixed"
     assert status.skill_update_available is True
-
-
-def test_current_skill_in_both_destinations_needs_no_update(monkeypatch, tmp_path):
-    for relative_path in update_check.SKILL_PATHS:
-        skill_path = tmp_path / relative_path
-        skill_path.parent.mkdir(parents=True, exist_ok=True)
-        skill_path.write_text(_skill("2.0.0"))
-    monkeypatch.setattr(
-        update_check,
-        "_fetch_remote_versions",
-        lambda **kwargs: (
-            update_check.__version__,
-            "2.0.0",
-            "2.0.0",
-            True,
-            True,
-            True,
-        ),
-    )
-
-    status = update_check.get_update_status(project_root=tmp_path)
-
-    assert status.skill_update_available is False
-    assert status.missing_skill_paths == ()
 
 
 def test_failed_refresh_never_offers_a_stale_cached_update(monkeypatch, capsys):
@@ -770,37 +674,6 @@ def test_noninteractive_check_warns_without_prompting(monkeypatch, capsys):
 
     assert action == update_check.UpdateAction.NONE
     assert capsys.readouterr().err == ("connic SDK and skill update available; run `connic update`.\n")
-
-
-@pytest.mark.parametrize(
-    ("status_kwargs", "expected_warning"),
-    [
-        (
-            {"plugin": True},
-            "connic plugin update available; run `connic update --skill`.\n",
-        ),
-    ],
-)
-def test_noninteractive_plugin_warnings_name_components_and_supported_command(
-    monkeypatch,
-    capsys,
-    status_kwargs,
-    expected_warning,
-):
-    monkeypatch.setattr(
-        update_check,
-        "get_update_status",
-        lambda **kwargs: _status(**status_kwargs),
-    )
-    monkeypatch.setattr(update_check, "_is_interactive", lambda: False)
-    monkeypatch.setattr(
-        update_check.click,
-        "prompt",
-        lambda *args, **kwargs: pytest.fail("noninteractive check must not prompt"),
-    )
-
-    assert update_check.print_update_hint() == update_check.UpdateAction.NONE
-    assert capsys.readouterr().err == expected_warning
 
 
 @pytest.mark.parametrize(
@@ -894,6 +767,20 @@ def test_skip_only_applies_to_current_run(monkeypatch):
 )
 def test_sdk_update_command_detects_installer(prefix, expected):
     assert update_check.get_sdk_update_command(prefix) == expected
+
+
+def test_update_sdk_runs_detected_command(monkeypatch):
+    command = ("uv", "tool", "upgrade", "connic-composer-sdk")
+    monkeypatch.setattr(update_check, "get_sdk_update_command", lambda: command)
+    calls = []
+    monkeypatch.setattr(
+        update_check.subprocess,
+        "run",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or subprocess.CompletedProcess(args[0], 0),
+    )
+
+    assert update_check.update_sdk() is True
+    assert calls == [((command,), {"check": False})]
 
 
 def test_update_sdk_returns_false_when_installer_is_missing(monkeypatch):

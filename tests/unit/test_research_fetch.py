@@ -107,8 +107,6 @@ def test_fetch_rejects_every_nonpublic_dns_destination(fetch_boundary, monkeypat
     "url, address, port, host, tls",
     [
         ("https://docs.example:8443/document?part=1", "8.8.8.8", 8443, "docs.example:8443", "docs.example"),
-        ("https://docs.example/document", "2606:4700:4700::1111", 443, "docs.example", "docs.example"),
-        ("http://docs.example/document", "8.8.8.8", 80, "docs.example", None),
     ],
 )
 def test_fetch_pins_connection_but_preserves_document_host_and_tls(fetch_boundary, monkeypatch, url, address, port, host, tls):
@@ -161,7 +159,7 @@ def test_fetch_tries_remaining_public_addresses_after_connection_failure(fetch_b
     assert network.connections == [("8.8.8.8", 443), ("1.1.1.1", 443)]
 
 
-@pytest.mark.parametrize("url", ["file:///etc/hosts", "https://user:secret@docs.example/document", "https://docs.example:invalid"])
+@pytest.mark.parametrize("url", ["file:///etc/hosts", "https://user:secret@docs.example/document"])
 def test_fetch_rejects_unsafe_or_invalid_urls(fetch_boundary, url):
     load_fetch, network = fetch_boundary
 

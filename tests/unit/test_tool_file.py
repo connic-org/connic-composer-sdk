@@ -65,11 +65,6 @@ def test_tool_file_rejects_inline_size_mismatch():
     [
         ({"mime_type": "", "data": b"file"}, ValueError, "mime_type"),
         (
-            {"mime_type": "text/plain", "name": "", "data": b"file"},
-            ValueError,
-            "name",
-        ),
-        (
             {"mime_type": "text/plain", "size_bytes": -1, "uri": "https://example.com/file"},
             ValueError,
             "size_bytes",

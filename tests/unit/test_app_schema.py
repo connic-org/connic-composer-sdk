@@ -84,6 +84,18 @@ def test_app_defaults_and_environment_overrides_replace_whole_values():
     assert parsed.for_environment("Development") is None
 
 
+def test_auth_is_optional_and_can_be_set_per_environment():
+    parsed = AppFile.model_validate({
+        "key": "portal",
+        "build": {"command": "npm run build", "output": "dist"},
+        "environments": {"Staging": {"auth": {"mode": "connic"}}, "Production": {}},
+    })
+
+    assert parsed.auth is None
+    assert parsed.for_environment("Staging")["auth"].mode == "connic"
+    assert parsed.for_environment("Production")["auth"] is None
+
+
 def test_dev_environments_get_the_dev_overrides_unless_environments_names_them():
     parsed = app(
         environments={"Production": None, "Sandbox": {"name": "Sandbox portal"}},
@@ -115,6 +127,7 @@ def test_null_override_removes_domain():
 @pytest.mark.parametrize(
     "auth, message",
     [
+        ({"mode": "public", "issuer": "https://login.example.com"}, "auth.issuer doesn't apply to public apps"),
         ({"mode": "connic", "client_id": "abc"}, "auth.client_id doesn't apply to connic apps"),
         ({"mode": "oidc", "client_id": "abc", "client_secret": "${SECRET}"}, "auth.issuer is required for oidc apps"),
         (
@@ -148,6 +161,7 @@ def test_auth_settings_are_checked_per_mode(auth, message):
         ({"command": "npm run build", "output": "."}, "build.output must be a folder inside the app"),
         ({"command": "npm run build\nrm -rf /", "output": "dist"}, "build commands must be a single line"),
         ({"command": "npm run build -- ${MODE}", "output": "dist"}, "build commands can't use"),
+        ({"command": "npm run build", "output": "dist", "node": "18"}, "node"),
     ],
 )
 def test_build_settings_are_checked(build, message):
@@ -178,6 +192,7 @@ def test_instances_only_apps_need_no_build_and_embed_origins_are_normalized():
         ({"key": "reports"}, "build is required unless instances_only is true"),
         ({"key": "reports", "instances_only": True, "embed": {"origins": ["http://example.com"]}}, "must be an origin"),
         ({"key": "reports", "instances_only": True, "embed": {"origins": ["*"]}}, "must be an origin"),
+        ({"key": "reports", "instances_only": True, "embed": {"origins": []}}, "origins"),
     ],
 )
 def test_instances_only_and_embed_origins_are_checked(data, message):
@@ -309,7 +324,10 @@ def test_set_writes_field_rules_list_lookups_and_wildcards_produce_the_spec_shap
     [
         ({"database": {"tickets": {"fields": {"notes": "new.author == user.id"}}}}, "access.database.tickets.fields.notes: 'new' isn't available here; use doc, user"),
         ({"database": {"tickets": {"set": {"by": {"value": "doc.id", "writes": ["update"]}}}}}, "access.database.tickets.set.by: 'doc' isn't available here; use user"),
+        ({"database": {"tickets": {"set": {"by": {"value": "user.id", "writes": ["delete"]}}}}}, "Input should be 'insert' or 'update'"),
         ({"database": {"tickets": {"set": {"by": {"value": "user.id", "writes": ["update", "update"]}}}}}, "writes lists insert and update at most once each"),
+        ({"database": {"tickets": {"set": {"by": {"value": "user.id", "writes": []}}}}}, "at least 1 item"),
+        ({"retrieval": {"help": {"store": True}}}, "retrieval.help.store"),
         ({"database": {"tickets": {"set": {"_owner": "user.id"}}}}, "access.database.tickets.set: '_owner' must be a field name"),
         ({"database": {"tickets": {"fields": {"a.b": "true"}}}}, "access.database.tickets.fields: 'a.b' must be a field name"),
     ],
@@ -322,12 +340,12 @@ def test_set_entries_and_field_rules_are_checked(access, message):
 @pytest.mark.parametrize(
     "access, message",
     [
-        ({"database": {"tickets": {"read": "docs.author_id == user.id"}}}, "access.database.tickets.read: unknown name 'docs'"),
         (
             {"database": {"tickets": {"insert": "doc.author_id == user.id"}}},
             "access.database.tickets.insert: 'doc' isn't available here; use new, user",
         ),
         ({"database": {"tickets": {"read": "new.status == 'open'"}}}, "access.database.tickets.read: 'new' isn't available here"),
+        ({"database": {"tickets": {"set": {"author_id": "doc.id"}}}}, "access.database.tickets.set.author_id: 'doc' isn't available here; use user"),
         ({"files": {"reports": {"read": "doc.path"}}}, "access.files.reports.read: 'doc' isn't available here; use file, user"),
         ({"files": {"reports": {"write": "file.size < 10"}}}, "access.files.reports.write: 'file' isn't available here; use new, user"),
         ({"runs": {"read": "approval.id"}}, "access.runs.read: 'approval' isn't available here; use run, user"),
@@ -370,6 +388,29 @@ def test_rules_accept_literals_paths_and_membership():
     assert parsed.access.database["tickets"].update.startswith("new.tags")
 
 
+@pytest.mark.parametrize("value", [1, ["doc.id"], {"read": "true"}])
+def test_rules_must_be_expressions_or_bools(value):
+    with pytest.raises(ValidationError, match="valid string"):
+        app(access={"database": {"tickets": {"read": value}}})
+
+
+@pytest.mark.parametrize(
+    "access, message",
+    [
+        ({"database": {"tickets": {"write": "true"}}}, "database.tickets.write"),
+        ({"files": {"reports": {"insert": "true"}}}, "files.reports.insert"),
+        ({"runs": {"delete": "true"}}, "runs.delete"),
+        ({"sessions": {"cancel": "true"}}, "sessions.cancel"),
+        ({"approvals": {"update": "true"}}, "approvals.update"),
+        ({"retrieval": {"help": {"read": "true"}}}, "retrieval.help.read"),
+        ({"search": {}}, "search"),
+    ],
+)
+def test_unknown_resources_and_operations_are_rejected(access, message):
+    with pytest.raises(ValidationError, match=message):
+        app(access=access)
+
+
 @pytest.mark.parametrize("folder", ["/", "reports/../secrets"])
 def test_invalid_files_folders_are_rejected(folder):
     with pytest.raises(ValidationError, match="Invalid files folder"):
@@ -387,6 +428,7 @@ def test_invalid_files_folders_are_rejected(folder):
             {"team": {"collection": "teams", "where": "true"}, "member": {"collection": "members", "where": "doc.team == team.id"}},
             "lookups.member.where: 'team' isn't available here; use doc, user",
         ),
+        ({"member": {"collection": "members"}}, "where"),
     ],
 )
 def test_lookup_names_and_where_rules_are_checked(lookups, message):
@@ -428,10 +470,11 @@ def test_rules_are_checked_against_the_lookups_of_each_environment():
 @pytest.mark.parametrize(
     "data",
     [
+        {"type": "kafka", "connection": "kafka", "config": {"topic": "t"}, "triggers": ["assistant"]},
         {"type": "webhook", "triggers": ["assistant"]},
         {"type": "webhook", "config": {"sync": True}, "triggers": ["assistant"], "environments": {"Staging": {"config": {"sync": False}}}},
     ],
-    ids=["http-without-sync", "http-without-sync-in-one-environment"],
+    ids=["kafka", "http-without-sync", "http-without-sync-in-one-environment"],
 )
 def test_apps_only_is_limited_to_sync_http_and_websocket_connectors(data):
     with pytest.raises(ValidationError, match="apps_only needs a websocket connector or an http connector with config.sync true"):

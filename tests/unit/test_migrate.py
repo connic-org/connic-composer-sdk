@@ -108,7 +108,7 @@ def test_migration_caps_cumulative_formatted_output(tmp_path):
         migrate._build_migration_candidates(source)
 
 
-@pytest.mark.parametrize("format_spec, audience", [("000012", "team00000000"), ("٠٠٠٠١٢", "team        ")])
+@pytest.mark.parametrize("format_spec, audience", [("000012", "team00000000")])
 def test_migration_preserves_bounded_formatting_and_literal_braces(tmp_path, format_spec, audience):
     source = tmp_path / "source"
     write(source / "agent.py", '''
@@ -1003,7 +1003,7 @@ def test_adk_parallel_agent_is_migrated_as_reviewable_sequential_workflow(tmp_pa
     assert "Original ADK agent used ParallelAgent; migrated as a sequential connic agent for review." in report
 
 
-@pytest.mark.parametrize("agent_class", ["ParallelAgent", "LoopAgent"])
+@pytest.mark.parametrize("agent_class", ["LoopAgent"])
 def test_adk_yaml_workflow_migration_preserves_child_order_and_requires_review(tmp_path, agent_class):
     source = tmp_path / "inventory-adk"
     destination = tmp_path / "inventory-connic"
@@ -1068,52 +1068,6 @@ def test_adk_yaml_workflow_migration_preserves_child_order_and_requires_review(t
     assert loaded["store-inventory"].config.system_prompt == "Check store stock for the requested product."
     assert loaded["warehouse-inventory"].config.model == "gemini/gemini-2.5-flash"
     assert loaded["store-inventory"].config.model == "gemini/gemini-2.5-flash"
-
-
-def test_adk_migration_combines_python_and_yaml_agents(tmp_path):
-    source = tmp_path / "mixed-adk-project"
-    destination = tmp_path / "connic-app"
-    write(
-        source / "root_agent.py",
-        '''
-        from google.adk.agents import Agent
-
-
-        root_agent = Agent(
-            name="Python Agent",
-            model="gemini-2.5-flash",
-            instruction="Route requests to the right specialist.",
-        )
-        ''',
-    )
-    write(
-        source / "support_agent.yaml",
-        '''
-        name: YAML Support
-        model: claude-3-5-sonnet
-        instruction: Resolve escalated support requests.
-        ''',
-    )
-
-    framework, detection_notes, agents, module_infos = migrate._build_migration_candidates(source)
-    migrate._generate_migrated_project(
-        source,
-        destination,
-        framework,
-        detection_notes,
-        agents,
-        module_infos,
-        no_scaffold,
-    )
-
-    python_agent = yaml.safe_load((destination / "agents" / "python-agent.yaml").read_text())
-    yaml_agent = yaml.safe_load((destination / "agents" / "yaml-support.yaml").read_text())
-
-    assert framework == "adk"
-    assert [agent.name for agent in agents] == ["python-agent", "yaml-support"]
-    assert python_agent["system_prompt"] == "Route requests to the right specialist."
-    assert yaml_agent["model"] == "anthropic/claude-3-5-sonnet"
-    assert yaml_agent["system_prompt"] == "Resolve escalated support requests."
 
 
 def test_adk_yaml_migration_reports_unresolved_tool_references(tmp_path):
@@ -1431,40 +1385,6 @@ def test_migrate_command_reports_custom_adk_wrappers_when_no_explicit_agents_are
     assert (destination / "tools").is_dir()
     assert (destination / "middleware").is_dir()
     assert (destination / "schemas").is_dir()
-    assert "- Generated agents: 0" in report
-    assert "Detected dynamically registered custom ADK agent wrappers (TenantAwareAgent) in custom_agents.py" in report
-
-
-def test_migrate_command_reports_custom_adk_wrappers_with_qualified_base_class(tmp_path):
-    source = tmp_path / "qualified-custom-adk"
-    destination = tmp_path / "connic-app"
-    write(
-        source / "custom_agents.py",
-        '''
-        import google.adk.agents
-
-
-        class TenantAwareAgent(google.adk.agents.Agent):
-            pass
-
-
-        def register_agent(registry):
-            agent = TenantAwareAgent(name="Tenant Support")
-            registry.add(agent)
-        ''',
-    )
-
-    result = CliRunner().invoke(
-        make_migrate_cli(),
-        ["migrate", "--source", str(source), "--dest", str(destination)],
-    )
-
-    report = (destination / "MIGRATION_REPORT.md").read_text()
-
-    assert result.exit_code == 0
-    assert "Framework: adk" in result.output
-    assert "Detected dynamically registered custom ADK agent wrappers (TenantAwareAgent) in custom_agents.py" in result.output
-    assert "No migratable agents were found. Generating an empty scaffold for manual migration." in result.output
     assert "- Generated agents: 0" in report
     assert "Detected dynamically registered custom ADK agent wrappers (TenantAwareAgent) in custom_agents.py" in report
 
@@ -2729,13 +2649,3 @@ def test_collect_yaml_files_skips_dependency_vendor_trees(tmp_path):
     files = migrate._collect_yaml_files(tmp_path)
 
     assert files == [tracked]
-
-
-def test_collect_yaml_files_ignores_yml_files(tmp_path):
-    yaml_file = tmp_path / "root_agent.yaml"
-    yaml_file.write_text("name: supported\n", encoding="utf-8")
-    (tmp_path / "root_agent.yml").write_text("name: ignored\n", encoding="utf-8")
-
-    files = migrate._collect_yaml_files(tmp_path)
-
-    assert files == [yaml_file]

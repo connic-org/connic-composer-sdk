@@ -148,6 +148,47 @@ def test_test_file_resolves_nested_child_agent_expectations():
     }
 
 
+def test_test_file_uses_schema_defaults_for_minimal_suite():
+    test_file = ConnicTestFile.model_validate(
+        {
+            "tests": [
+                {
+                    "name": "plain_message_no_tools",
+                    "payload": "say hello",
+                }
+            ]
+        }
+    )
+
+    assert test_file.version == "1.0"
+    assert test_file.agent is None
+    resolved = test_file.resolved(test_file.tests[0])
+    assert resolved["strict_mocks"] is False
+    assert resolved["strict_approval_decisions"] is False
+    assert resolved == {
+        "name": "plain_message_no_tools",
+        "payload": "say hello",
+        "files": [],
+        "builder": None,
+        "builder_args": None,
+        "mocks": None,
+        "strict_mocks": False,
+        "strict_hook_mocks": False,
+        "strict_middleware_mocks": False,
+        "strict_guardrail_mocks": False,
+        "approval_decisions": [],
+        "strict_approval_decisions": False,
+        "runs": 1,
+        "success_threshold": 100,
+        "timeout_s": 120,
+        "expected_result": None,
+        "expected_tool_calls": [],
+        "expected_tool_call_order": [],
+        "expected_no_tool_calls": [],
+        "expected_child_agents": None,
+    }
+
+
 def test_test_file_rejects_duplicate_case_names():
     with pytest.raises(ValidationError, match="Duplicate test name 'same_name'"):
         ConnicTestFile.model_validate(
@@ -224,7 +265,8 @@ def test_approval_decision_response_preserves_text():
 @pytest.mark.parametrize(("decision", "response"), [
     ("reject", "012345"),
     ("approve", " \n"),
-], ids=["reject", "whitespace"])
+    ("approve", "a" * 16385),
+], ids=["reject", "whitespace", "too_long"])
 def test_approval_decision_rejects_invalid_response(decision, response):
     with pytest.raises(ValidationError):
         ConnicTestApprovalDecision(tool="get_mfa", decision=decision, response=response)
@@ -254,6 +296,7 @@ def test_strict_approval_decisions_inherits_from_defaults():
     "decision",
     [
         {"tool": "   ", "decision": "approve"},
+        {"tool": "billing.refund", "decision": "approved"},
         {"tool": "billing.refund", "decision": "approve", "params": "   "},
     ],
 )
@@ -270,6 +313,43 @@ def test_approval_decisions_reject_invalid_entries(decision):
                 ]
             }
         )
+
+
+def test_resolved_isolates_approval_decisions_from_caller():
+    test_file = ConnicTestFile.model_validate(
+        {
+            "tests": [
+                {
+                    "name": "hitl",
+                    "payload": "refund",
+                    "approval_decisions": [
+                        {"tool": "billing.refund", "decision": "approve"}
+                    ],
+                }
+            ]
+        }
+    )
+
+    resolved = test_file.resolved(test_file.tests[0])
+    resolved["approval_decisions"][0]["tool"] = "billing.capture"
+
+    assert test_file.tests[0].approval_decisions[0].tool == "billing.refund"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("runs", 0),
+        ("runs", 101),
+        ("success_threshold", 0),
+        ("success_threshold", 101),
+        ("timeout_s", 0),
+        ("timeout_s", 3601),
+    ],
+)
+def test_defaults_enforce_runner_limits(field, value):
+    with pytest.raises(ValidationError):
+        ConnicTestDefaults.model_validate({field: value})
 
 
 @pytest.mark.parametrize(
@@ -360,6 +440,31 @@ def test_child_agent_expected_tool_call_order_rejects_invalid_entries(expected_t
         )
 
 
+def test_tests_list_must_not_be_empty():
+    with pytest.raises(ValidationError):
+        ConnicTestFile.model_validate({"tests": []})
+
+
+def test_test_case_accepts_files_list_alongside_payload():
+    test_file = ConnicTestFile.model_validate(
+        {
+            "tests": [
+                {
+                    "name": "extracts_invoice_total",
+                    "payload": "extract the total",
+                    "files": ["invoice_a.pdf", "invoice_b.png"],
+                }
+            ]
+        }
+    )
+
+    resolved = test_file.resolved(test_file.tests[0])
+    assert resolved["files"] == ["invoice_a.pdf", "invoice_b.png"]
+    assert resolved["builder"] is None
+    assert resolved["builder_args"] is None
+    assert resolved["payload"] == "extract the total"
+
+
 def test_test_case_accepts_builder_without_payload():
     test_file = ConnicTestFile.model_validate(
         {
@@ -427,7 +532,7 @@ def test_test_case_requires_app_and_end_user_together(visitor):
     "bad_filename",
     [
         "subdir/file.pdf",
-        "back\\slash.pdf",
+        "..hidden.pdf",
         "with space.pdf",
     ],
 )

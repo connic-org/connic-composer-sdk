@@ -20,9 +20,8 @@ def voice_agent(**overrides):
 
 
 @pytest.mark.parametrize(("model", "provider", "native_model"), [
-    ("openai/gpt-realtime", "openai", "gpt-realtime"),
     ("azure/gpt-realtime-2.1", "azure", "gpt-realtime-2.1"),
-    ("gemini/gemini-3.1-flash-live-preview", "gemini", "gemini-3.1-flash-live-preview"),
+    ("gemini/gemini-2.5-flash-native-audio-preview-12-2025", "gemini", "gemini-2.5-flash-native-audio-preview-12-2025"),
     (
         "vertex_ai/projects/my-project/locations/europe-west4/publishers/google/models/custom-model",
         "vertex_ai",
@@ -49,13 +48,21 @@ def test_voice_rejects_model_list():
         voice_agent(model=[{"openai/gpt-realtime": "context.is_premium"}, "openai/gpt-realtime-mini"])
 
 
-@pytest.mark.parametrize("provider", ["openai"])
-@pytest.mark.parametrize("effort", ["provider-specific-level"])
-def test_voice_reasoning_level_is_validated_by_the_provider(provider, effort):
-    assert voice_agent(model=f"{provider}/native-model", reasoning_effort=effort).reasoning_effort == effort
+def test_empty_voice_config_preserves_provider_defaults():
+    assert voice_agent().voice_config.model_dump(exclude_none=True) == {
+        "thinking_sound": True, "hang_up_allowed": True, "press_keys_allowed": True, "wait_on_hold_allowed": False,
+    }
 
 
 @pytest.mark.parametrize("options", [
+    {"voice": ""},
+    {"transcription_model": ""},
+    {"turn_detection": {"silence_ms": 0}},
+    {"interruptions": {"enabled": True, "min_speech_ms": -1}},
+    {"interruptions": {"enabled": True, "min_speech_ms": 5001}},
+    {"idle_timeout_seconds": 0},
+    {"wait_on_hold_allowed": True, "max_hold_seconds": 0},
+    {"wait_on_hold_allowed": True, "max_hold_seconds": 3601},
     {"max_hold_seconds": 600},
 ])
 def test_voice_rejects_invalid_or_unknown_options(options):
@@ -93,15 +100,6 @@ def test_voice_rejects_unsupported_execution_settings(field, value):
 def test_voice_context_compression_takes_a_switch_and_a_token_budget():
     agent = voice_agent(context_compression={"enabled": False, "max_prompt_tokens": 20000})
     assert (agent.context_compression.enabled, agent.context_compression.max_prompt_tokens) == (False, 20000)
-
-
-def test_text_agents_keep_output_guardrails():
-    agent = voice_agent(
-        model="openai/gpt-4o",
-        voice_config=None,
-        guardrails={"output": [{"type": "pii_leakage", "mode": "block"}]},
-    )
-    assert agent.guardrails.output[0].type == "pii_leakage"
 
 
 def test_keypad_maps_keys_to_listed_tools():

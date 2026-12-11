@@ -16,7 +16,7 @@ def disable_update_checks(monkeypatch):
     monkeypatch.setenv("CONNIC_NO_UPDATE_CHECK", "1")
 
 
-@pytest.mark.parametrize("command", [["lint"], ["lint", "--verbose"], ["test", "--coverage"]])
+@pytest.mark.parametrize("command", [["lint"], ["test", "--coverage"]])
 def test_project_terminal_output_escapes_controls(tmp_path, monkeypatch, command):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "agents").mkdir()

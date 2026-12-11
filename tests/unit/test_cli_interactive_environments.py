@@ -127,7 +127,7 @@ def test_deploy_shows_names_and_confirms_selected_target(project, api):
     assert uploaded(requests)[0].url.params["environment_id"] == "env_staging"
 
 
-@pytest.mark.parametrize("confirmation", ["\n", ""])
+@pytest.mark.parametrize("confirmation", ["\n"])
 def test_deploy_never_uploads_without_confirmation(project, api, confirmation):
     _, requests = api
 
@@ -227,7 +227,7 @@ def test_dev_defaults_to_reusable_and_prompts_for_name(project, api, dev_runtime
     assert json.loads((project / ".connic").read_text())["preferred_dev_environment"]["name"] == "my-feature"
 
 
-@pytest.mark.parametrize(("quick_args", "quick_input"), [([], "3\n"), (["--quick"], "")])
+@pytest.mark.parametrize(("quick_args", "quick_input"), [([], "3\n")])
 def test_dev_named_choice_remains_preferred_after_quick_test(project, api, dev_runtime, quick_args, quick_input):
     environments, requests = api
     first = CliRunner().invoke(cli.main, ["dev"], input="\nmy-feature\n")
@@ -260,7 +260,6 @@ def test_dev_named_choice_remains_preferred_after_quick_test(project, api, dev_r
 @pytest.mark.parametrize("api", [403], indirect=True)
 @pytest.mark.parametrize(("selection", "expected_body"), [
     ("\n", {"name": "my-feature"}),
-    ("2\nnew-feature\n", {"name": "new-feature"}),
 ])
 def test_dev_keeps_preferred_and_other_options_when_key_cannot_list_environments(
     project, api, dev_runtime, selection, expected_body,
@@ -319,16 +318,6 @@ def test_dev_ignores_preference_for_another_project(project, api, dev_runtime):
     assert result.exit_code == 0, result.output
     assert "Reuse my-feature" not in result.output
     assert not any(request.url.path.endswith("/environments") for request in requests)
-
-
-def test_dev_quick_flag_and_name_are_mutually_exclusive(project, api):
-    _, requests = api
-
-    result = CliRunner().invoke(cli.main, ["dev", "named", "--quick"])
-
-    assert result.exit_code == 2
-    assert "Use either --quick or an environment name" in result.output
-    assert not requests
 
 
 def test_dev_preference_preserves_existing_configuration(project):

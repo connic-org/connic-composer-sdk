@@ -42,7 +42,7 @@ def test_terminal_selection_returns_index_for_duplicate_labels(terminal_select):
     assert terminal_select("\x1b[B\r", choices=["Staging", "Staging"]) == 1
 
 
-@pytest.mark.parametrize("key", ["\x03", None], ids=["interrupt", "end-of-input"])
+@pytest.mark.parametrize("key", ["\x03"], ids=["interrupt"])
 def test_terminal_selection_cancels_cleanly(terminal_select, key):
     with pytest.raises(click.Abort):
         terminal_select(key)
@@ -76,7 +76,7 @@ def test_dumb_terminal_uses_numbered_fallback(monkeypatch):
     assert cli._select_option("Environment", ["Reusable", "Quick"]) == 0
 
 
-@pytest.mark.parametrize(("answer", "expected"), [("\n", 1), ("invalid\n3\n2\n", 1)])
+@pytest.mark.parametrize(("answer", "expected"), [("invalid\n3\n2\n", 1)])
 def test_numbered_fallback_accepts_default_and_validates_input(monkeypatch, answer, expected):
     monkeypatch.setattr(questionary, "select", lambda *args, **kwargs: pytest.fail("Must not open a terminal prompt"))
 

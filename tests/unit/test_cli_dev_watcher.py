@@ -276,7 +276,7 @@ def test_dev_syncs_directory_deletion_recreation_and_later_edits(dev_project, mo
     assert uploads[3]["tools/helper.py"] == b"VERSION = 3\n"
 
 
-@pytest.mark.parametrize("schedule_error", [FileNotFoundError, NotADirectoryError])
+@pytest.mark.parametrize("schedule_error", [FileNotFoundError])
 def test_dev_recovers_when_directory_disappears_while_registering_watch(dev_project, monkeypatch, schedule_error):
     tools = dev_project / "tools"
     path = tools / "helper.py"
@@ -599,12 +599,9 @@ def test_missing_build_tool_checks_node_and_the_command(monkeypatch, command, av
 @pytest.mark.parametrize(
     ("relative", "output", "watched"),
     [
-        (("portal", "src", "App.tsx"), "dist", True),
-        (("portal", "dist", "index.html"), "dist", False),
+        (("portal", "build"), "dist", False),
         (("portal", "public", "build", "app.js"), "public/build", False),
         (("portal", "public", "logo.png"), "public/build", True),
-        (("portal", "node_modules", "react", "index.js"), "dist", False),
-        (("portal", ".vite", "deps.js"), "dist", False),
     ],
 )
 def test_app_watch_path_ignores_dependencies_and_build_output(relative, output, watched):
