@@ -74,6 +74,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 import yaml
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
+from ._connector_catalog import GENERATED_FIELDS
 from .connector_fields import (
     CONFIG_FIELDS,
     CONNECTION_FIELDS,
@@ -129,29 +130,7 @@ CONNECTION_BRIDGE_TYPES = frozenset(name for name, fields in CONNECTION_FIELDS.i
 DEPRECATION_SUNSET = "April 30, 2027"
 VOICE_TYPES = frozenset({"twilio", "telnyx"})
 # Connectors that answer or place phone calls.
-CALL_TYPES = VOICE_TYPES | {"sip"}
-
-GENERATED_FIELDS: Dict[str, frozenset[str]] = {
-    "sip": frozenset({"sip_address", "trunk_username", "trunk_password"}),
-    "http": frozenset({"secret", "webhook_secret"}),
-    "websocket": frozenset({"secret"}),
-    "mcp": frozenset({"secret"}),
-    "s3": frozenset({"webhook_secret"}),
-    "telegram": frozenset({"secret_token"}),
-    "twilio": frozenset({"webhook_url"}),
-    "twilio_messaging": frozenset({"webhook_url", "sender_sid"}),
-    "telnyx": frozenset({"webhook_url", "application_id", "application_name"}),
-    "telnyx_messaging": frozenset({"webhook_url", "sender_id", "messaging_profile_id", "setup_mode"}),
-    "jira": frozenset({"webhook_secret", "webhook_id", "account_id"}),
-    "linear": frozenset({"webhook_id", "webhook_secret", "team_id"}),
-    "notion": frozenset({"data_source_id", "data_source_name", "title_property"}),
-    "gitlab": frozenset({"webhook_secret", "signing_token", "webhook_id", "project_id", "signed"}),
-    "shopify": frozenset({"subscription_ids"}),
-    "pipedrive": frozenset({"webhook_id", "webhook_password"}),
-    "google_pubsub": frozenset({"push_endpoint"}),
-    "whatsapp": frozenset({"webhook_url", "display_phone_number"}),
-    "instagram": frozenset({"account_id", "username", "subscribed_fields"}),
-}
+CALL_TYPES = frozenset(name for name, sections in CONNECTOR_SECTIONS.items() if "calls" in sections)
 
 # Config keys that have a dedicated place in the file.
 _RELOCATED_CONFIG_KEYS = {

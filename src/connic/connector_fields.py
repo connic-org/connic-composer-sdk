@@ -23,12 +23,9 @@ from ._connector_catalog import (
     CONNECTION_FIELDS,
     DOMAIN_TYPES,
 )
-from ._connector_catalog import (
-    CONNECTOR_SECTIONS as CONNECTOR_SECTIONS,
-)
-from ._connector_catalog import (
-    TOOL_OPERATIONS as TOOL_OPERATIONS,
-)
+from ._connector_catalog import CONNECTOR_SECTIONS as CONNECTOR_SECTIONS
+from ._connector_catalog import FILE_TYPES as FILE_TYPES
+from ._connector_catalog import TOOL_OPERATIONS as TOOL_OPERATIONS
 
 _VARIABLE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
 _INTEGER = re.compile(r"-?[0-9]+")
@@ -54,12 +51,6 @@ DEPRECATED_CONFIG_FIELDS: Dict[str, frozenset[str]] = {"s3": frozenset({"endpoin
 # Credentials of types that gained Connections later. Until April 30, 2027 a file without a connection may keep
 # them in its config, as before.
 INLINE_CONNECTION_FIELDS: Dict[str, frozenset[str]] = {"telegram": frozenset({"bot_token"})}
-
-# Types whose events can carry files, so their triggers can set files_required.
-FILE_TYPES = frozenset({
-    "http", "mcp", "websocket", "email", "s3", "kafka", "sqs", "telegram", "twilio_messaging", "telnyx_messaging",
-    "outlook", "rabbitmq", "mqtt", "azure_service_bus", "gmail", "whatsapp", "instagram",
-})
 
 
 _CRON_MACROS = frozenset({"@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"})

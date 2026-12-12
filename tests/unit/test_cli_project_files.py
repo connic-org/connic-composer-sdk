@@ -1651,6 +1651,70 @@ def test_run_lint_quiet_reports_compact_success_and_errors(tmp_path, capsys):
     assert "references unknown agent 'missing-agent'" in output.err
 
 
+def test_plan_compares_local_deployments_without_running_tools_or_exposing_configuration(tmp_path, monkeypatch):
+    baseline = tmp_path / "before"
+    project = tmp_path / "after"
+    for root in (baseline, project):
+        root.mkdir()
+        _write_minimal_support_agent(root)
+        (root / "tools").mkdir()
+        (root / "tools" / "crm.py").write_text(
+            "from pathlib import Path\nPath('executed').touch()\ndef lookup(): return 'private-code'\n"
+        )
+        (root / "agents" / "_defaults.yaml").write_text(
+            "tools: [crm.lookup]\n"
+            "mcp_servers:\n  - name: external\n    url: https://example.com/hidden-url\n"
+            "    headers: {Authorization: 'Bearer private-header'}\n"
+        )
+        (root / "connectors").mkdir()
+        (root / "connectors" / "orders.yaml").write_text(
+            "type: webhook\ntriggers: [support]\nenvironments: {Staging: null}\n"
+        )
+        (root / "apps").mkdir()
+        (root / "apps" / "portal.yaml").write_text("instances_only: true\nauth: {mode: public}\n")
+        (root / ".env").write_text("API_KEY=private-key\n")
+    (baseline / "tools" / "retired.py").write_text("def old(): pass\n")
+    (project / "agents" / "_defaults.yaml").write_text(
+        (project / "agents" / "_defaults.yaml").read_text()
+        + "access:\n  database:\n    orders:\n      read: true\n      update: doc.owner == 'private-filter'\n"
+    )
+    (project / "retrieval").mkdir()
+    (project / "retrieval" / "guide.txt").write_text("private-document")
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(cli, "print_update_hint", lambda: pytest.fail("plan must work offline"))
+    before = sorted(tmp_path.rglob("*"))
+    runner = CliRunner()
+    args = ["plan", "--against", str(baseline), "--env", "Staging", "--json"]
+    result = runner.invoke(cli.main, args)
+    assert result.exit_code == 0, result.output or result.exception
+    assert runner.invoke(cli.main, args).output == result.output
+    plan = json.loads(result.output)
+    assert plan["agents"]["support"]["access"]["rules"]["database"]["orders"] == {"read": True, "update": "conditional"}
+    assert plan["connectors"]["orders"]["routes"][0]["triggers"] == ["support"]
+    assert plan["apps"]["portal"]["routes"][0]["auth"] == "public"
+    assert plan["digest"] != plan["previous_digest"]
+    assert [(change["action"], change["name"]) for change in plan["changes"]] == [
+        ("changed", "support"), ("changed", "agents/_defaults.yaml"),
+        ("added", "retrieval/guide.txt"), ("removed", "tools/retired.py"),
+    ]
+    assert "access" in plan["changes"][0]["fields"]
+    assert not any(value in result.output for value in ("private-", "hidden-url", "Help customers.", ".env"))
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_plan_rejects_an_invalid_baseline_without_returning_source_values(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_minimal_support_agent(tmp_path)
+    (tmp_path / "before" / "agents").mkdir(parents=True)
+    (tmp_path / "before" / "agents" / "invalid.yaml").write_text("name: [private-value")
+
+    result = CliRunner().invoke(cli.main, ["plan", "--against", "before", "--json"])
+
+    assert result.exit_code == 1
+    assert json.loads(result.output)["source"] == "baseline"
+    assert "private-value" not in result.output
+
+
 def test_lint_command_reports_empty_project_without_agents(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "print_update_hint", lambda: None)

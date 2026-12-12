@@ -227,6 +227,9 @@ CONFIG_FIELDS = {
     },
 }
 
+FILE_TYPES = frozenset(['azure_service_bus', 'email', 'gmail', 'http', 'instagram', 'kafka', 'mcp', 'mqtt', 'outlook', 'rabbitmq',
+        's3', 'sqs', 'telegram', 'telnyx_messaging', 'twilio_messaging', 'websocket', 'whatsapp'])
+
 CONNECTOR_SECTIONS = {
     'azure_service_bus': ('triggers', 'results'),
     'connic': ('triggers',),
@@ -468,4 +471,26 @@ TOOL_OPERATIONS = {
     'whatsapp': frozenset(['block_user', 'get_business_profile', 'get_media', 'get_phone_number_status', 'list_blocked_users',
         'list_message_templates', 'mark_as_read', 'send_interactive_message', 'send_message', 'send_reaction',
         'unblock_user']),
+}
+
+GENERATED_FIELDS = {
+    'gitlab': frozenset(['project_id', 'signed', 'signing_token', 'webhook_id', 'webhook_secret']),
+    'google_pubsub': frozenset(['push_endpoint']),
+    'http': frozenset(['secret', 'webhook_secret']),
+    'instagram': frozenset(['account_id', 'subscribed_fields', 'username']),
+    'jira': frozenset(['account_id', 'webhook_id', 'webhook_secret']),
+    'linear': frozenset(['team_id', 'webhook_id', 'webhook_secret']),
+    'mcp': frozenset(['secret']),
+    'notion': frozenset(['data_source_id', 'data_source_name', 'title_property']),
+    'pipedrive': frozenset(['webhook_id', 'webhook_password']),
+    's3': frozenset(['webhook_secret']),
+    'shopify': frozenset(['subscription_ids']),
+    'sip': frozenset(['sip_address', 'trunk_password', 'trunk_username']),
+    'telegram': frozenset(['secret_token']),
+    'telnyx': frozenset(['application_id', 'application_name', 'webhook_url']),
+    'telnyx_messaging': frozenset(['messaging_profile_id', 'sender_id', 'setup_mode', 'webhook_url']),
+    'twilio': frozenset(['webhook_url']),
+    'twilio_messaging': frozenset(['sender_sid', 'webhook_url']),
+    'websocket': frozenset(['secret']),
+    'whatsapp': frozenset(['display_phone_number', 'webhook_url']),
 }

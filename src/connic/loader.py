@@ -38,6 +38,7 @@ from .core import (
     Tool,
     ToolHook,
 )
+from .manifest import DeploymentManifest, compile_manifest
 from .project_paths import AUDIO_EXTENSIONS, PROJECT_DIRECTORIES, contained_source
 from .terminal import escape_terminal_text
 
@@ -287,6 +288,18 @@ class ProjectLoader:
         self._connector_file_types: Optional[Dict[str, str]] = None
         # Keys of files in connectors/ that aren't deployed to the environment
         self._connector_files_elsewhere: Set[str] = set()
+
+    def compile_manifest(
+        self,
+        agents: List[Agent],
+        connectors: Dict[str, ConnectorFile],
+        apps: Dict[str, AppFile],
+        file_hashes: Dict[Path, bytes],
+    ) -> DeploymentManifest:
+        """Compile a validated source snapshot, using this loader's environment selection."""
+        if self._load_errors or not agents:
+            raise ValueError("Cannot compile a project with invalid or missing agents")
+        return compile_manifest(agents, connectors, apps, file_hashes, environment=self._environment, dev=self._dev)
 
     def _discover_agent_files(self) -> List[Path]:
         """Discover agent YAML files recursively under agents/."""

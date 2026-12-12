@@ -9,11 +9,14 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, Literal, NamedTuple
+from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple
 
 import click
 import httpx
 import questionary
+
+if TYPE_CHECKING:
+    from .test_schema import TestFile
 
 from . import __version__
 from .app_schema import (
@@ -662,7 +665,7 @@ def _apply_update_action(action: UpdateAction | None) -> bool:
 @click.pass_context
 def main(ctx: click.Context):
     """connic composer SDK - Build agents with code."""
-    if ctx.invoked_subcommand in {"skill", "update"}:
+    if ctx.invoked_subcommand in {"skill", "update", "plan"}:
         return
 
     action = print_update_hint()
@@ -3290,6 +3293,81 @@ def _parse_login_token(token: str) -> tuple[str, str]:
         _err("Invalid token format. Expected project_id:api_key")
         raise SystemExit(1)
     return project_id, api_key
+
+
+def _local_manifest(root: Path, environment: str | None):
+    from contextlib import chdir, redirect_stderr, redirect_stdout
+    from io import StringIO
+
+    # Validation messages can contain source excerpts. Keep untrusted values
+    # out of machine-readable output, including when a parser warns or fails.
+    with chdir(root), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+        file_hashes = {}
+        states = {}
+        valid, _, _ = _validate_project_files(include_apps=True, file_hashes=file_hashes, file_states=states)
+        if not valid:
+            raise click.ClickException("Invalid deployment files. Check paths, file types and upload limits.")
+        loader = ProjectLoader(".", environment=environment, validation_only=True)
+        if loader.tools_dir.is_dir():
+            loader.discover_tools()
+        agents = loader.load_agents() if loader.agents_dir.is_dir() else []
+        if loader._load_errors or not agents:
+            raise click.ClickException("Invalid agents or tools. Run connic lint locally for details.")
+        connectors = loader.load_connectors(agents)
+        if loader._load_errors:
+            raise click.ClickException("Invalid connectors. Run connic lint locally for details.")
+        apps = loader.load_apps(connectors, agents=agents)
+        if loader._load_errors:
+            raise click.ClickException("Invalid apps. Run connic lint locally for details.")
+        _, errors = _test_suite_errors(loader.project_root, {agent.config.name for agent in agents})
+        if errors:
+            raise click.ClickException("Invalid test suites. Run connic lint locally for details.")
+        if _project_files_changed(states):
+            raise click.ClickException("Project files changed during validation. Run connic plan again.")
+        return loader.compile_manifest(agents, connectors, apps, file_hashes)
+
+
+@main.command()
+@click.option("--env", help="Resolve connector and app overrides for this environment name.")
+@click.option("--against", type=click.Path(exists=True, file_okay=False, path_type=Path), help="Compare with another local project directory.")
+@click.option("--json", "as_json", is_flag=True, help="Print the manifest and changes as JSON.")
+def plan(env: str | None, against: Path | None, as_json: bool):
+    """Preview local deployment changes without login, uploads or running project code.
+
+    The server still checks environment resources, credentials, permissions and
+    plan limits at deployment. Without --env, include every declared environment.
+    """
+    source = "project"
+    try:
+        manifest = _local_manifest(Path.cwd(), env)
+        previous = None
+        if against is not None:
+            source = "baseline"
+            previous = _local_manifest(against, env)
+    except (OSError, ValueError, click.ClickException) as exc:
+        message = exc.message if isinstance(exc, click.ClickException) else "Cannot read project files. Run connic lint locally for details."
+        if as_json:
+            click.echo(json.dumps({"error": message, "source": source}))
+            raise click.exceptions.Exit(1) from None
+        raise click.ClickException(f"{source}: {message}") from None
+
+    preview = manifest.preview(previous)
+    if as_json:
+        click.echo(json.dumps(preview, sort_keys=True))
+        return
+    _h1("Local deployment plan")
+    _info(f"Manifest {manifest.digest}")
+    if previous:
+        for change in preview["changes"]:
+            fields = f" ({', '.join(change['fields'])})" if change.get("fields") else ""
+            _info(f"{change['action']} {change['resource']}/{change['name']}{fields}")
+        if not preview["changes"]:
+            _info("No changes.")
+    else:
+        for group in ("agents", "connectors", "apps"):
+            _info(f"{group}: {', '.join(sorted(preview[group])) or 'none'}")
+        _info(f"{len(preview['files'])} source files")
+    _info("Environment resources, credentials, permissions and plan limits are checked at deployment.")
 
 
 # =============================================================================
