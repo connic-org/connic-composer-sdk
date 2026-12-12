@@ -27,7 +27,6 @@ def test_project_terminal_output_escapes_controls(tmp_path, monkeypatch, command
         "model: openai/gpt-4o\n"
         "system_prompt: Help customers.\n"
         f"description: {json.dumps(CONTROL_TEXT)}\n"
-        f"output_schema: {json.dumps(CONTROL_TEXT)}\n"
     )
     if command[0] == "lint":
         for directory in ("middleware", "hooks"):
@@ -37,13 +36,18 @@ def test_project_terminal_output_escapes_controls(tmp_path, monkeypatch, command
     result = CliRunner().invoke(cli.main, command, color=True)
 
     assert result.exit_code == 0, repr(result.output)
-    assert f"Could not load output schema '{ESCAPED_TEXT}'" in result.output
     assert "\x1b[2J" not in result.output
     assert "\x1b[36m" in result.output
     if command[0] == "lint":
         assert f"Description: {ESCAPED_TEXT}" in result.output
         assert "middleware for invalid\\x1b[2J" in result.output
         assert "tool hooks for invalid\\x1b[2J" in result.output
+        with (tmp_path / "agents" / "support.yaml").open("a") as agent:
+            agent.write(f"output_schema: {json.dumps(CONTROL_TEXT)}\n")
+        invalid = CliRunner().invoke(cli.main, command, color=True)
+        assert invalid.exit_code == 1
+        assert ESCAPED_TEXT in invalid.output
+        assert "\x1b[2J" not in invalid.output
     else:
         assert "│ support\\x0a " in result.output
         table_lines = [line for line in click.unstyle(result.output).splitlines() if line.startswith("    │")]

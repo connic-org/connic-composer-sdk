@@ -76,6 +76,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, f
 
 from .connector_fields import (
     CONFIG_FIELDS,
+    CONNECTION_FIELDS,
     CONNECTOR_SECTIONS,
     DEPRECATED_CONFIG_FIELDS,
     FILE_TYPES,
@@ -122,13 +123,9 @@ _LEGACY_MODES: Dict[str, Tuple[str, ...]] = {
 # Voice connector files from before outbound calls name no mode; they answer calls.
 _MODE_WHEN_OMITTED = {"twilio": "sync", "telnyx": "sync", "sip": "sync"}
 
-CONNECTION_TYPES = frozenset({
-    "kafka", "sqs", "s3", "postgres", "email", "twilio", "twilio_messaging", "telnyx", "telnyx_messaging", "slack", "github",
-    "outlook", "rabbitmq", "mqtt", "azure_service_bus", "jira", "linear", "shopify", "pipedrive", "teams", "gmail", "google_sheets",
-    "google_pubsub", "gitlab", "whatsapp", "instagram", "notion", "stripe", "telegram", "connic",
-})
+CONNECTION_TYPES = frozenset(CONNECTION_FIELDS)
 # Types whose Bridge belongs to their Connection; a connector-level bridge is deprecated until April 30, 2027.
-CONNECTION_BRIDGE_TYPES = frozenset({"kafka", "sqs", "s3", "postgres", "email", "rabbitmq", "mqtt"})
+CONNECTION_BRIDGE_TYPES = frozenset(name for name, fields in CONNECTION_FIELDS.items() if "bridge_id" in fields)
 DEPRECATION_SUNSET = "April 30, 2027"
 VOICE_TYPES = frozenset({"twilio", "telnyx"})
 # Connectors that answer or place phone calls.

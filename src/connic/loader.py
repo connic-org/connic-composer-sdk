@@ -987,13 +987,12 @@ class ProjectLoader:
         config.source_path = agent_file.relative_to(self.project_root).as_posix()
         
         # Load output schema if specified (LLM agents only)
-        if config.output_schema:
+        if config.output_schema is not None:
             if config.type == AgentType.LLM:
                 try:
-                    schema_dict = self._load_schema(config.output_schema)
-                    config.output_schema_dict = schema_dict
-                except Exception as e:
-                    print(escape_terminal_text(f"Warning: Could not load output schema '{config.output_schema}' for agent '{config.name}': {e}"))
+                    config.output_schema_dict = self._load_schema(config.output_schema)
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f"Cannot load output_schema '{config.output_schema}' for agent '{config.name}': {exc}") from exc
             else:
                 print(escape_terminal_text(f"Warning: output_schema is only supported for LLM agents. Ignoring for '{config.name}' (type: {config.type.value})"))
         
@@ -1392,7 +1391,15 @@ class ProjectLoader:
         
         if "type" not in schema_dict:
             raise ValueError(f"Schema '{schema_name}' must have a 'type' field")
-        
+
+        from jsonschema.exceptions import SchemaError
+        from jsonschema.validators import validator_for
+
+        try:
+            validator_for(schema_dict).check_schema(schema_dict)
+        except SchemaError as exc:
+            raise ValueError(f"{exc.json_path}: {exc.message}") from exc
+
         # Cache the loaded schema
         self._loaded_schemas[schema_name] = schema_dict
         return schema_dict

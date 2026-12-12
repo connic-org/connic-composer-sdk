@@ -2009,7 +2009,14 @@ def test_load_schema_rejects_symlink_escape(tmp_path, symlink_kind):
         loader._load_schema("order")
 
 
-def test_missing_output_schema_records_warning_without_blocking_agent(tmp_path, capsys):
+@pytest.mark.parametrize(
+    "schema",
+    [None, "{", '{"type": "object", "properties": {"reply": {"type": "text"}}}'],
+    ids=["missing", "malformed-json", "invalid-property-type"],
+)
+def test_invalid_output_schema_prevents_loading_an_unstructured_agent(tmp_path, schema):
+    if schema is not None:
+        write_file(tmp_path / "schemas" / "support-summary.json", schema)
     write_file(
         tmp_path / "agents" / "structured-agent.yaml",
         """
@@ -2023,10 +2030,7 @@ def test_missing_output_schema_records_warning_without_blocking_agent(tmp_path, 
         """,
     )
 
-    agent = ProjectLoader(str(tmp_path)).load_agent("structured-agent")
-
-    assert agent.config.output_schema_dict is None
-    assert "Could not load output schema 'support-summary'" in capsys.readouterr().out
+    assert ProjectLoader(str(tmp_path)).load_agents() == []
 
 
 # ---------------------------------------------------------------------------
