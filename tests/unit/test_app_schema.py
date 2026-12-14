@@ -1,6 +1,7 @@
 from textwrap import dedent
 
 import pytest
+from click.testing import CliRunner
 from pydantic import ValidationError
 
 from connic import cli
@@ -584,6 +585,27 @@ def test_loader_checks_instance_only_apps_and_the_apps_agents_publish(tmp_path):
         "apps/charts.yaml: apps/charts/ is only built with build; add build or remove the folder",
         "agents/assistant.yaml: apps: app 'missing' isn't in apps/",
     ]
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["no-apps-directory", "excluded-environment"])
+def test_plan_rejects_unavailable_app_on_nested_agent(tmp_path, monkeypatch, declared):
+    monkeypatch.chdir(tmp_path)
+    write_file(
+        tmp_path / "agents" / "billing" / "assistant.yaml",
+        """
+        version: "1.0"
+        name: assistant
+        description: Answers questions
+        model: openai/gpt-4o
+        system_prompt: Help the user.
+        apps: [{app: portal}]
+        """,
+    )
+    if declared:
+        write_file(tmp_path / "apps" / "portal.yaml", "instances_only: true\nenvironments: {Production: null}")
+        assert CliRunner().invoke(cli.main, ["plan", "--env", "Production"]).exit_code == 0
+    result = CliRunner().invoke(cli.main, ["plan", "--env", "Staging"])
+    assert result.exit_code == 1
 
 
 def test_loader_reports_invalid_rules_with_the_file(tmp_path):

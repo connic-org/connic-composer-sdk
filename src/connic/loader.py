@@ -39,7 +39,7 @@ from .core import (
     ToolHook,
 )
 from .manifest import DeploymentManifest, compile_manifest
-from .project_paths import AUDIO_EXTENSIONS, PROJECT_DIRECTORIES, contained_source
+from .project_paths import AUDIO_EXTENSIONS, PROJECT_DIRECTORIES, contained_source, excluded_project_path
 from .terminal import escape_terminal_text
 
 # List of predefined tool names - SDK knows names only, not implementations
@@ -307,8 +307,7 @@ class ProjectLoader:
         seen_paths = set()
 
         for agent_file in self.agents_dir.rglob("*.yaml"):
-            relative_parts = agent_file.relative_to(self.agents_dir).parts
-            if any(part.startswith(".") for part in relative_parts):
+            if excluded_project_path(agent_file.relative_to(self.agents_dir)):
                 continue
 
             # _defaults.yaml files provide cascading defaults, not agents.
@@ -398,6 +397,16 @@ class ProjectLoader:
                     f"Expected a base agent named '{name.split('-test-')[0]}' to exist."
                 )
 
+        for agent in agents:
+            config = agent.config
+            if config.type == AgentType.SEQUENTIAL:
+                for ref in config.agents:
+                    if ref not in loaded_names:
+                        location = f" ({config.source_path})" if config.source_path else ""
+                        self._load_errors.append(
+                            f"Sequential agent '{config.name}'{location} references unknown agent '{ref}'"
+                        )
+
         cycle = self._find_sequential_dependency_cycle(agents)
         if cycle:
             self._load_errors.append(
@@ -469,7 +478,7 @@ class ProjectLoader:
             return "must be an MP3 or WAV file"
         if len(parts) < 2 or parts[0] not in PROJECT_DIRECTORIES or ".." in parts:
             return f"must be in one of the project folders: {', '.join(PROJECT_DIRECTORIES)}"
-        if not (self.project_root / Path(*parts)).is_file():
+        if excluded_project_path(Path(*parts)) or not (self.project_root / Path(*parts)).is_file():
             return f"'{path.strip()}' doesn't exist in the project"
         return None
 
@@ -483,8 +492,8 @@ class ProjectLoader:
         connectors: Dict[str, ConnectorFile] = {}
         errors: List[str] = []
         for path in sorted(self.connectors_dir.rglob("*")):
-            relative_parts = path.relative_to(self.connectors_dir).parts
-            if any(part.startswith(".") for part in relative_parts) or not path.is_file():
+            relative_path = path.relative_to(self.connectors_dir)
+            if excluded_project_path(relative_path) or not path.is_file():
                 continue
             relative = path.relative_to(self.project_root).as_posix()
             if path.suffix == ".yml":
@@ -492,7 +501,7 @@ class ProjectLoader:
                 continue
             if path.suffix != ".yaml":
                 continue
-            if len(relative_parts) > 1:
+            if len(relative_path.parts) > 1:
                 errors.append(f"{relative}: connector files must be directly inside connectors/")
                 continue
             try:
@@ -624,12 +633,10 @@ class ProjectLoader:
         if self.apps_dir.is_symlink():
             self._load_errors.append(f"Symbolic links are not allowed: {self.apps_dir}")
             return {}
-        if not self.apps_dir.is_dir():
-            return {}
-
         apps: Dict[str, AppFile] = {}
         folders = set()
-        for path in sorted(self.apps_dir.iterdir()):
+        paths = sorted(self.apps_dir.iterdir()) if self.apps_dir.is_dir() else []
+        for path in paths:
             if path.name.startswith("."):
                 continue
             relative = path.relative_to(self.project_root).as_posix()
@@ -714,10 +721,12 @@ class ProjectLoader:
 
         for agent in agents or []:
             for entry in agent.config.apps:
-                if entry.app not in apps:
-                    self._load_errors.append(
-                        f"agents/{agent.config.name}.yaml: apps: app '{entry.app}' isn't in apps/"
-                    )
+                location = agent.config.source_path or f"agents/{agent.config.name}.yaml"
+                app = apps.get(entry.app)
+                if app is None:
+                    self._load_errors.append(f"{location}: apps: app '{entry.app}' isn't in apps/")
+                elif self._environment is not None and app.for_environment(self._environment, dev=self._dev) is None:
+                    self._load_errors.append(f"{location}: apps: app '{entry.app}' isn't deployed to {self._environment}")
 
         return apps
 
@@ -1381,7 +1390,7 @@ class ProjectLoader:
             FileNotFoundError: If schema file doesn't exist
             json.JSONDecodeError: If schema file is not valid JSON
         """
-        if not schema_name or schema_name in {".", ".."} or any(char in schema_name for char in "/\\:\0"):
+        if not schema_name or schema_name.startswith(".") or any(char in schema_name for char in "/\\:\0"):
             raise ValueError(f"Schema '{schema_name}' must be a bare identifier (no path separators)")
 
         # Check cache first
@@ -1909,8 +1918,7 @@ class ProjectLoader:
         seen_paths = set()
 
         for tool_file in self.tools_dir.rglob("*.py"):
-            relative_parts = tool_file.relative_to(self.tools_dir).parts
-            if any(part.startswith(".") for part in relative_parts):
+            if excluded_project_path(tool_file.relative_to(self.tools_dir)):
                 continue
             if tool_file.name.startswith("_"):
                 continue

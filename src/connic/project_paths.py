@@ -14,6 +14,11 @@ RETRIEVAL_EXTENSIONS = (
 MAX_RETRIEVAL_DEPTH = 10
 
 
+def excluded_project_path(path: Path) -> bool:
+    """Whether a project-relative path is hidden or generated Python cache data."""
+    return path.suffix == ".pyc" or any(part.startswith(".") or part == "__pycache__" for part in path.parts)
+
+
 def retrieval_path_error(path: Path) -> str | None:
     """Why the file at ``path`` under retrieval/ can't become a retrieval entry, or None."""
     folders = path.parts[:-1]

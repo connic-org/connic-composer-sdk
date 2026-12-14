@@ -34,18 +34,18 @@ def _write_agent(project: Path, name: str) -> None:
     )
 
 
-def _write_suite(path: Path, agent: str | None = None) -> None:
+def _write_suite(path: Path, agent: str | None = None, case: str = "answers") -> None:
     lines = ['version: "1.0"']
     if agent:
         lines.append(f"agent: {agent}")
-    lines += ["tests:", "  - name: answers", '    payload: "hello"']
+    lines += ["tests:", f"  - name: {case}", '    payload: "hello"']
     _write(path, "\n".join(lines))
 
 
 def test_lint_passes_when_every_suite_targets_a_loaded_agent(tmp_path, capsys):
     _write_agent(tmp_path, "order-agent")
     _write_suite(tmp_path / "tests" / "order-agent.yaml")
-    _write_suite(tmp_path / "tests" / "nested" / "refunds.yaml", agent="order-agent")
+    _write_suite(tmp_path / "tests" / "nested" / "refunds.yaml", agent="order-agent", case="refunds")
 
     assert cli._run_lint(project_root=str(tmp_path)) is True
     assert "2 test suite(s) found" in capsys.readouterr().out
@@ -106,13 +106,48 @@ def test_lint_reports_suite_schema_errors(tmp_path, capsys):
     assert "at least 1 item" in err
 
 
-def test_lint_skips_files_the_test_runner_never_reads(tmp_path):
+def test_lint_skips_files_the_test_runner_never_reads(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     _write_agent(tmp_path, "order-agent")
     _write_suite(tmp_path / "tests" / "unknown.yml")
     _write_suite(tmp_path / "tests" / ".drafts" / "unknown.yaml")
+    _write(tmp_path / "tests" / "files" / "example.yaml", "title: attachment")
+    _write_suite(tmp_path / "tests" / "__pycache__" / "unknown.yaml")
     (tmp_path / "tests" / "empty.yaml").write_text("")
 
-    assert cli._run_lint(quiet=True, project_root=str(tmp_path)) is True
+    assert CliRunner().invoke(cli.main, ["lint"]).exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("suite", "missing"),
+    [
+        ("tests: [{name: a, payload: hi, files: [invoice.pdf]}]", "files/invoice.pdf"),
+        ("tests: [{name: a, builder: invoice}]", "builders/invoice.py"),
+        ("defaults: {mocks: payments}\ntests: [{name: a, payload: hi}]", "mocks/payments.py"),
+        ("defaults: {mocks: shared}\ntests: [{name: a, payload: hi, mocks: custom.py}]", "mocks/custom.py"),
+        ("tests: [{name: a, payload: hi, files: [.local]}]", "files/.local"),
+    ],
+    ids=["fixture", "builder", "default-mocks", "case-mocks", "excluded-fixture"],
+)
+def test_lint_rejects_unavailable_test_assets(tmp_path, monkeypatch, suite, missing):
+    monkeypatch.chdir(tmp_path)
+    _write_agent(tmp_path, "order-agent")
+    _write(tmp_path / "tests" / "order-agent.yaml", suite)
+    _write(tmp_path / "tests" / "mocks" / "shared.py", "")
+    _write(tmp_path / "tests" / "files" / ".local", "not uploaded")
+    result = CliRunner().invoke(cli.main, ["lint"])
+    assert result.exit_code == 1
+    assert missing in result.stderr
+
+
+def test_plan_rejects_duplicate_cases_across_split_suites(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_agent(tmp_path, "order-agent")
+    _write_suite(tmp_path / "tests" / "order-agent.yaml")
+    _write_suite(tmp_path / "tests" / "nested" / "duplicate.yaml", agent="order-agent")
+    result = CliRunner().invoke(cli.main, ["plan", "--json"])
+    assert result.exit_code == 1
+    assert json.loads(result.output)["source"] == "project"
 
 
 def test_lint_rejects_suite_linked_outside_tests(tmp_path, capsys):
@@ -127,12 +162,12 @@ def test_lint_rejects_suite_linked_outside_tests(tmp_path, capsys):
     assert "is outside" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("as_json", [False])
-def test_test_command_stops_on_unknown_agent_before_upload(tmp_path, monkeypatch, as_json):
+@pytest.mark.parametrize("suite", ["orders.yaml", "files/payload.yaml"], ids=["unknown-agent", "fixtures-only"])
+def test_test_command_stops_on_invalid_or_missing_suite_before_upload(tmp_path, monkeypatch, suite):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".connic").write_text(json.dumps({"api_key": "cnc_test_secret", "project_id": "proj_123"}))
     _write_agent(tmp_path, "order-agent")
-    _write_suite(tmp_path / "tests" / "orders.yaml")
+    _write_suite(tmp_path / "tests" / suite)
 
     def fail_if_called(*args, **kwargs):
         raise AssertionError("test should not package or upload a project with an invalid suite")
@@ -140,8 +175,11 @@ def test_test_command_stops_on_unknown_agent_before_upload(tmp_path, monkeypatch
     monkeypatch.setattr(cli, "_package_project_for_tests", fail_if_called)
     monkeypatch.setattr(cli.httpx, "Client", fail_if_called)
 
-    result = CliRunner().invoke(cli.main, ["test"] + (["--json"] if as_json else []))
+    result = CliRunner().invoke(cli.main, ["test"])
 
     assert result.exit_code == 1, result.output
-    assert "tests/orders.yaml: unknown agent 'orders'" in result.stderr
-    assert "`connic lint` checks the whole project" in result.stderr
+    if suite == "orders.yaml":
+        assert "tests/orders.yaml: unknown agent 'orders'" in result.stderr
+        assert "`connic lint` checks the whole project" in result.stderr
+    else:
+        assert "payload" not in result.stderr

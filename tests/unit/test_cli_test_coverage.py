@@ -179,14 +179,16 @@ def test_mapping_form_of_expected_tool_calls_counts_as_covered(tmp_path):
     assert agent["percent"] == 100.0
 
 
-def test_short_name_in_expected_tool_calls_matches_full_ref(tmp_path):
-    """`- add` (bare function name) matches a tool whose ref is `calculator.add`."""
+@pytest.mark.parametrize(("ref", "percent"), [("add", 100.0), ("other.add", 0.0)])
+def test_short_name_in_expected_tool_calls_matches_full_ref(tmp_path, monkeypatch, ref, percent):
     _write_calculator_tool(tmp_path)
     _write_llm_agent(tmp_path, "math-agent", tools=["calculator.add"])
-    _write_test_file(tmp_path, "math-agent", [["add"]])
+    _write_test_file(tmp_path, "math-agent", [[ref]])
 
-    [agent] = cli._compute_local_coverage(tmp_path)["agents"]
-    assert agent["percent"] == 100.0
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli.main, ["test", "--coverage", "--json"])
+    assert result.exit_code == 0
+    assert json.loads(result.output)["agents"][0]["percent"] == percent
 
 
 def test_expected_tool_call_order_counts_as_covered(tmp_path):

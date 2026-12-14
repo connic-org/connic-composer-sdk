@@ -344,6 +344,7 @@ Related docs:
 | `connic dev [name]`                   | Start or reconnect to a named dev environment directly          |
 | `connic deploy --list`                | List available deployment environments by name                 |
 | `connic test`                         | Run declarative test suites from `tests/` against an environment |
+| `connic plan`                         | Preview a deployment locally without login, uploads, or running project code |
 | `connic deploy`                       | Deploy from the CLI to a connic environment for projects without a connected Git repository |
 | `connic migrate`                      | Migrate a LangChain or Google ADK project into a connic project |
 
@@ -379,6 +380,8 @@ This is the main development loop when you need real connectors, predefined tool
 Use `connic test` for one-shot declarative test suites from `tests/`, including CI runs and deploy-gate parity.
 
 ### Deployment
+
+Run `connic plan` from the project directory to preview its agents, connectors, apps, and files. Use `connic plan --against ../baseline --env staging --json` to compare with another local project directory and report additions, removals, and changes as JSON. Omit `--env` to include all declared environments. Environment resources, credentials, permissions, and plan limits are checked at deployment.
 
 Deployment targets connic-managed environments.
 

@@ -674,6 +674,7 @@ class TestFile(BaseModel):
     version: str = Field(default="1.0")
     agent: Optional[str] = Field(
         default=None,
+        pattern=r"\S",
         description="Agent name. Defaults to the filename stem (e.g. tests/foo.yaml → foo).",
     )
     defaults: TestDefaults = Field(default_factory=TestDefaults)

@@ -926,9 +926,21 @@ def test_login_command_stops_when_browser_approval_is_denied_or_expires(tmp_path
     assert not (tmp_path / ".connic").exists()
 
 
-def test_init_command_creates_documented_minimal_project(tmp_path, monkeypatch):
+@pytest.mark.parametrize("blocked", [None, "schemas", "requirements.txt"], ids=["new", "expected-directory", "expected-file"])
+def test_init_command_creates_documented_minimal_project(tmp_path, monkeypatch, blocked):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "print_update_hint", lambda: None)
+
+    if blocked:
+        path = tmp_path / blocked
+        if blocked == "schemas":
+            path.write_text("existing")
+        else:
+            path.mkdir()
+        result = CliRunner().invoke(cli.main, ["init", "."])
+        assert result.exit_code == 1
+        assert list(tmp_path.iterdir()) == [path]
+        return
 
     result = CliRunner().invoke(cli.main, ["init", "my-agents"])
 
@@ -1402,14 +1414,18 @@ def test_init_command_reports_missing_template_from_fetched_catalog(tmp_path, mo
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "print_update_hint", lambda: None)
     fetched = tmp_path / "catalog"
-    fetched.mkdir()
+    (fetched / "invoice" / "agents").mkdir(parents=True)
+    (fetched / "invoice" / "agents" / "extractor.yaml").write_text("name: invoice-extractor\n")
     monkeypatch.setattr(cli, "_fetch_templates_from_github", lambda: fetched)
 
-    result = CliRunner().invoke(cli.main, ["init", "project", "--templates=missing"])
+    runner = CliRunner()
+    result = runner.invoke(cli.main, ["init", "project", "--templates=invoice,missing"])
 
     assert result.exit_code == 1
     assert "Fetched" in result.output
     assert "Template 'missing' not found" in result.output
+    assert not (tmp_path / "project").exists()
+    assert runner.invoke(cli.main, ["init", "project", "--templates=invoice"]).exit_code == 0
 
 
 def test_fetch_templates_from_github_extracts_main_branch_archive(tmp_path, monkeypatch):
@@ -1468,10 +1484,11 @@ def test_init_command_stops_when_template_catalog_is_unavailable(tmp_path, monke
 
     assert result.exit_code == 1
     assert "Could not fetch templates" in result.output
-    assert not any(path.is_file() for path in (workspace / "project").rglob("*"))
+    assert not (workspace / "project").exists()
 
 
-def test_init_command_merges_fetched_templates_into_documented_project(tmp_path, monkeypatch):
+@pytest.mark.parametrize("target", ["new", "existing", "file-conflict", "template-conflict", "directory-conflict"])
+def test_init_command_merges_fetched_templates_into_documented_project(tmp_path, monkeypatch, target):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "print_update_hint", lambda: None)
     catalog = tmp_path / "catalog"
@@ -1489,14 +1506,42 @@ def test_init_command_merges_fetched_templates_into_documented_project(tmp_path,
     (support / "README.md").write_text("# Customer Support\n\nAnswer support questions.\n")
     monkeypatch.setattr(cli, "_fetch_templates_from_github", lambda: catalog)
 
-    result = CliRunner().invoke(cli.main, ["init", "project", "--templates=invoice,customer-support"])
+    project = tmp_path / "project"
+    if target in {"existing", "file-conflict"}:
+        (project / "tools").mkdir(parents=True)
+        monkeypatch.chdir(project)
+        (project / "requirements.txt").write_text("# existing\n\nmy-library==1\nHTTPX~=0.27")
+        tool = project / "tools" / "invoice_tools.py"
+        tool.write_text("def custom(): pass\n" if target == "file-conflict" else (invoice / "tools" / tool.name).read_text())
+    elif target in {"template-conflict", "directory-conflict"}:
+        other = support / "tools" / "invoice_tools.py"
+        if target == "directory-conflict":
+            other /= "lookup.py"
+        other.parent.mkdir(parents=True)
+        other.write_text("def custom(): pass\n")
+
+    name = "." if project.exists() else "project"
+    result = CliRunner().invoke(cli.main, ["init", name, "--templates=invoice,customer-support"])
+
+    if target == "file-conflict":
+        assert result.exit_code == 1
+        assert tool.read_text() == "def custom(): pass\n"
+        assert not (project / "agents").exists()
+        assert (project / "requirements.txt").read_text() == "# existing\n\nmy-library==1\nHTTPX~=0.27"
+        return
+    if target in {"template-conflict", "directory-conflict"}:
+        assert result.exit_code == 1
+        assert not project.exists()
+        return
 
     assert result.exit_code == 0, result.output
-    project = tmp_path / "project"
     assert (project / "agents" / "invoice" / "extractor.yaml").read_text() == "name: invoice-extractor\n"
     assert (project / "agents" / "customer-support" / "assistant.yaml").read_text() == "name: customer-support\n"
     assert (project / "tools" / "invoice_tools.py").exists()
-    assert (project / "requirements.txt").read_text().splitlines() == ["pypdf>=4", "httpx>=0.25"]
+    if target == "existing":
+        assert (project / "requirements.txt").read_text() == "# existing\n\nmy-library==1\nHTTPX~=0.27\npypdf>=4\n"
+    else:
+        assert (project / "requirements.txt").read_text().splitlines() == ["pypdf>=4", "httpx>=0.25"]
     readme = (project / "README.md").read_text()
     assert "## Invoice Agent" in readme
     assert "## Customer Support" in readme
@@ -1623,6 +1668,14 @@ def test_lint_command_reports_unknown_sequential_agent_reference(tmp_path, monke
     assert "references unknown agent 'missing-agent'" in result.output
     assert "Validation failed with 1 error(s)" in result.output
 
+    plan = CliRunner().invoke(cli.main, ["plan", "--json"])
+    assert plan.exit_code == 1
+    assert json.loads(plan.output)["source"] == "project"
+
+    monkeypatch.setattr(cli.httpx, "Client", lambda **kwargs: pytest.fail("dev must reject missing agents offline"))
+    dev = CliRunner().invoke(cli.main, ["dev", "--quick", "--api-key", "test", "--project-id", "project"])
+    assert dev.exit_code == 1
+
 
 def test_run_lint_quiet_reports_compact_success_and_errors(tmp_path, capsys):
     valid_project = tmp_path / "valid"
@@ -1657,6 +1710,10 @@ def test_plan_compares_local_deployments_without_running_tools_or_exposing_confi
     for root in (baseline, project):
         root.mkdir()
         _write_minimal_support_agent(root)
+        (root / "agents" / "__pycache__").mkdir()
+        (root / "agents" / "__pycache__" / "draft.yaml").write_text("ignored")
+        (root / "agents" / "old__pycache__jobs").mkdir()
+        (root / "agents" / "support.yaml").rename(root / "agents" / "old__pycache__jobs" / "support.yaml")
         (root / "tools").mkdir()
         (root / "tools" / "crm.py").write_text(
             "from pathlib import Path\nPath('executed').touch()\ndef lookup(): return 'private-code'\n"
@@ -1689,6 +1746,8 @@ def test_plan_compares_local_deployments_without_running_tools_or_exposing_confi
     assert result.exit_code == 0, result.output or result.exception
     assert runner.invoke(cli.main, args).output == result.output
     plan = json.loads(result.output)
+    assert "agents/old__pycache__jobs/support.yaml" in plan["files"]
+    assert "agents/__pycache__/draft.yaml" not in plan["files"]
     assert plan["agents"]["support"]["access"]["rules"]["database"]["orders"] == {"read": True, "update": "conditional"}
     assert plan["connectors"]["orders"]["routes"][0]["triggers"] == ["support"]
     assert plan["apps"]["portal"]["routes"][0]["auth"] == "public"
@@ -2477,6 +2536,10 @@ def test_test_command_forwards_filter_to_default_test_environment_and_returns_js
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "print_update_hint", lambda: None)
     write_minimal_test_project(tmp_path)
+    (tmp_path / "apps" / "portal").mkdir(parents=True)
+    (tmp_path / "apps" / "portal" / "package.json").write_text('{"scripts":{"build":"vite build"}}')
+    (tmp_path / "apps" / "portal" / "package-lock.json").write_text("{}")
+    (tmp_path / "apps" / "portal.yaml").write_text("build: {command: npm run build, output: dist}\n")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "support.yaml").write_text(
         "agent: support\n"
@@ -2485,6 +2548,8 @@ def test_test_command_forwards_filter_to_default_test_environment_and_returns_js
         "  success_threshold: 100\n"
         "tests:\n"
         "  - name: handles_refund_request\n"
+        "    app: portal\n"
+        "    end_user: {id: customer-42}\n"
         "    payload: '{\"message\":\"refund order 123\"}'\n"
         "    expected_result: status == \"completed\"\n"
         "  - name: handles_shipping_question\n"
@@ -2559,7 +2624,7 @@ def test_test_command_forwards_filter_to_default_test_environment_and_returns_js
             assert json["test_filter"] == "refund"
             tar_data = base64.b64decode(json["files_data"])
             with tarfile.open(fileobj=io.BytesIO(tar_data), mode="r:gz") as tar:
-                assert sorted(tar.getnames()) == ["agents/support.yaml", "tests/support.yaml"]
+                assert sorted(tar.getnames()) == ["agents/support.yaml", "apps/portal.yaml", "tests/support.yaml"]
             return Response(202, {"id": "run_123"})
 
     monkeypatch.setattr(cli.httpx, "Client", FakeClient)

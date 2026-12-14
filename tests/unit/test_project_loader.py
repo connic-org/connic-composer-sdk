@@ -2010,23 +2010,28 @@ def test_load_schema_rejects_symlink_escape(tmp_path, symlink_kind):
 
 
 @pytest.mark.parametrize(
-    "schema",
-    [None, "{", '{"type": "object", "properties": {"reply": {"type": "text"}}}'],
-    ids=["missing", "malformed-json", "invalid-property-type"],
+    ("name", "schema"),
+    [
+        ("support-summary", None),
+        ("support-summary", "{"),
+        ("support-summary", '{"type": "object", "properties": {"reply": {"type": "text"}}}'),
+        (".draft", '{"type": "object"}'),
+    ],
+    ids=["missing", "malformed-json", "invalid-property-type", "excluded-file"],
 )
-def test_invalid_output_schema_prevents_loading_an_unstructured_agent(tmp_path, schema):
+def test_invalid_output_schema_prevents_loading_an_unstructured_agent(tmp_path, name, schema):
     if schema is not None:
-        write_file(tmp_path / "schemas" / "support-summary.json", schema)
+        write_file(tmp_path / "schemas" / f"{name}.json", schema)
     write_file(
         tmp_path / "agents" / "structured-agent.yaml",
-        """
+        f"""
         version: "1.0"
         name: structured-agent
         type: llm
         model: openai/gpt-5.2
         description: "Agent intended to return structured data."
         system_prompt: "Return a structured support summary."
-        output_schema: support-summary
+        output_schema: {name}
         """,
     )
 

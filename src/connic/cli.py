@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple
 
 import click
 import httpx
-import questionary
 
 if TYPE_CHECKING:
     from .test_schema import TestFile
@@ -30,7 +29,6 @@ from .app_schema import (
 )
 from .connector_fields import TOOL_OPERATIONS
 from .core import RetryOptions, model_choices
-from .lint_fix import access_replacement, fix_deprecations
 from .loader import ProjectLoader
 from .migrate import register_migrate_command
 from .project_paths import (
@@ -38,6 +36,7 @@ from .project_paths import (
     PROJECT_DIRECTORIES,
     RETRIEVAL_DIRECTORY,
     contained_source,
+    excluded_project_path,
     project_destination,
     retrieval_path_error,
 )
@@ -137,6 +136,8 @@ def _select_option(message: str, choices: list[str], default: int = 0) -> int:
         for index, label in enumerate(choices, start=1):
             _info(f"{index}. {label}")
         return click.prompt(f"  {message}", type=click.IntRange(1, len(choices)), default=default + 1) - 1
+
+    import questionary
 
     question = questionary.select(
         message,
@@ -503,10 +504,7 @@ def _validate_project_files(
             continue
 
         for filepath in dirpath.rglob("*"):
-            # Skip hidden files and __pycache__
-            if any(part.startswith(".") for part in filepath.parts):
-                continue
-            if "__pycache__" in str(filepath) or filepath.suffix == ".pyc":
+            if excluded_project_path(filepath):
                 continue
             if file_states is not None:
                 file_states[filepath] = _project_file_state(filepath)
@@ -1048,22 +1046,13 @@ def _offer_plugin_installs() -> None:
     _info(f"Coding agent setup: {AI_AGENT_SETUP_URL}")
 
 
-def _merge_template_into_project(
-    template_src: Path,
-    base_path: Path,
-    requirements_lines: list[str],
-    template_id: str,
-) -> str | None:
-    """Copy template folder contents into project, merge requirements.
-    
-    Returns the template README content if it exists, None otherwise.
-    """
+def _template_files(template_src: Path, base_path: Path, template_id: str):
     for subdir in (*PROJECT_DIRECTORIES, RETRIEVAL_DIRECTORY, APPS_DIRECTORY):
         src_dir = template_src / subdir
         dst_dir = project_destination(base_path / subdir, base_path)
         if src_dir.exists():
             contained_source(src_dir, template_src)
-            dst_dir.mkdir(exist_ok=True)
+            yield src_dir, dst_dir
             for f in src_dir.rglob("*"):
                 relative_path = f.relative_to(src_dir)
                 if subdir == APPS_DIRECTORY:
@@ -1081,8 +1070,41 @@ def _merge_template_into_project(
                     dst_dir / template_id / relative_path if subdir == "agents" else dst_dir / relative_path,
                     base_path,
                 )
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(source.read_bytes())
+                yield source, destination
+
+
+def _check_template_destinations(base_path: Path, templates: list[tuple[str, Path]]) -> None:
+    planned: dict[Path, Path] = {}
+    for tid, template_dir in templates:
+        for source, destination in _template_files(template_dir, base_path, tid):
+            previous = planned.get(destination, destination)
+            if previous.exists():
+                if previous.is_dir() and source.is_dir():
+                    continue
+                if previous.is_file() and source.is_file() and previous.read_bytes() == source.read_bytes():
+                    continue
+                _fail_and_exit(f"Cannot add template '{tid}': {destination} already exists with different contents.")
+            planned[destination] = source
+
+    for parent in {folder for destination in planned for folder in destination.parents}:
+        if planned.get(parent, parent).is_file():
+            _fail_and_exit(f"Cannot add templates: {parent} is a file but must be a directory.")
+
+
+def _merge_template_into_project(
+    template_src: Path,
+    base_path: Path,
+    requirements_lines: list[str],
+    template_id: str,
+) -> str | None:
+    """Copy template files, collect requirements and return the template README if present."""
+    for source, destination in _template_files(template_src, base_path, template_id):
+        if source.is_dir():
+            destination.mkdir(exist_ok=True)
+        elif not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with destination.open("xb") as target:
+                target.write(source.read_bytes())
     req_file = template_src / "requirements.txt"
     if req_file.exists():
         requirements_lines.extend(contained_source(req_file, template_src).read_text().strip().splitlines())
@@ -1093,21 +1115,36 @@ def _merge_template_into_project(
 
 
 def _write_merged_requirements(base_path: Path, lines: list[str]) -> None:
-    """Write merged, deduplicated requirements.txt."""
+    """Append missing template dependencies without rewriting the project's requirements."""
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.utils import canonicalize_name
+
+    def key(line: str) -> str:
+        try:
+            return canonicalize_name(Requirement(line.partition("#")[0]).name)
+        except InvalidRequirement:
+            return line.strip()
+
+    path = project_destination(base_path / "requirements.txt", base_path)
+    existing = path.read_text() if path.exists() else ""
+    existing_packages = {key(line) for line in existing.splitlines()}
     seen = set()
     unique = []
     for line in lines:
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            if stripped and stripped not in seen:
-                seen.add(stripped)
-                unique.append(line)
-        else:
-            pkg = stripped.split("#")[0].strip().split("==")[0].split(">=")[0].split("<=")[0]
-            if pkg and pkg not in seen:
-                seen.add(pkg)
-                unique.append(line)
-    project_destination(base_path / "requirements.txt", base_path).write_text("\n".join(unique) + "\n")
+        if existing_packages and key(stripped) in existing_packages:
+            continue
+        package = stripped
+        if not stripped.startswith("#"):
+            package = stripped.split("#")[0].strip().split("==")[0].split(">=")[0].split("<=")[0]
+        if package and package not in seen:
+            seen.add(package)
+            unique.append(line)
+    if unique:
+        with path.open("a") as requirements:
+            if existing and not existing.endswith("\n"):
+                requirements.write("\n")
+            requirements.write("\n".join(unique) + "\n")
 
 
 def _append_template_readmes(base_path: Path, template_readmes: list[str]) -> None:
@@ -1163,19 +1200,25 @@ def init(name: str, templates: str | None, skill: bool):
 
     base_path = Path(name)
 
-    if name != ".":
-        if base_path.exists():
-            _fail_and_exit(f"Directory '{name}' already exists.")
-        base_path.mkdir(parents=True)
-        _step(f"Created directory: {name}")
+    if name != "." and base_path.exists():
+        _fail_and_exit(f"Directory '{name}' already exists.")
 
-    _step("Creating project structure...")
-    for directory in ("agents", "tools", "middleware", "schemas"):
-        project_destination(base_path / directory, base_path).mkdir(exist_ok=True)
-    _ok("agents/, tools/, middleware/, schemas/")
+    try:
+        directories = [
+            project_destination(base_path / path, base_path)
+            for path in ("agents", "tools", "middleware", "schemas")
+        ]
+        for directory in directories:
+            if directory.exists() and not directory.is_dir():
+                _fail_and_exit(f"Cannot initialize project: {directory} must be a directory.")
+        for filename in (".gitignore", "requirements.txt", "README.md"):
+            path = project_destination(base_path / filename, base_path)
+            if path.exists() and not path.is_file():
+                _fail_and_exit(f"Cannot initialize project: {path} must be a file.")
+    except ValueError as exc:
+        _fail_and_exit(str(exc))
 
     if templates:
-        # Fetch and merge templates
         template_ids = [t.strip().lower() for t in templates.split(",") if t.strip()]
         if not template_ids:
             _fail_and_exit("No valid template names provided.")
@@ -1186,16 +1229,30 @@ def init(name: str, templates: str | None, skill: bool):
         extracted = _fetch_templates_from_github()
         if not extracted:
             _fail_and_exit("Could not fetch templates. Try again.")
-        else:
-            _ok("Fetched")
+        _ok("Fetched")
 
-        _step("Merging templates...")
-        requirements_lines = []
-        template_readmes: list[str] = []
+        template_dirs = []
         for tid in template_ids:
             template_dir = contained_source(extracted / tid, extracted)
             if not template_dir.is_dir():
                 _fail_and_exit(f"Template '{tid}' not found in connic-awesome-agents")
+            template_dirs.append((tid, template_dir))
+        _check_template_destinations(base_path, template_dirs)
+
+    if name != ".":
+        base_path.mkdir(parents=True)
+        _step(f"Created directory: {name}")
+
+    _step("Creating project structure...")
+    for directory in directories:
+        directory.mkdir(exist_ok=True)
+    _ok("agents/, tools/, middleware/, schemas/")
+
+    if templates:
+        _step("Merging templates...")
+        requirements_lines = []
+        template_readmes: list[str] = []
+        for tid, template_dir in template_dirs:
             readme_content = _merge_template_into_project(template_dir, base_path, requirements_lines, tid)
             if readme_content:
                 template_readmes.append(readme_content)
@@ -1435,7 +1492,6 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
     deprecation_warnings: list[str] = []
     for agent in agents:
         config = agent.config
-        agent_type = config.type.value if hasattr(config.type, 'value') else str(config.type)
 
         if config.reasoning_budget is not None:
             location = config.source_path or config.name
@@ -1446,6 +1502,8 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
         if config.uses_legacy_access():
             location = config.source_path or config.name
             import yaml as _yaml
+
+            from .lint_fix import access_replacement
 
             replacement = _yaml.safe_dump({"access": access_replacement(config)}, sort_keys=False).rstrip()
             deprecation_warnings.append(
@@ -1459,12 +1517,6 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
                     f"credential:\n  name: {server.oauth.app}\n  user: {server.oauth.user}"
                     + ("\n  connect_tool: true" if server.oauth.connect_tool else "")
                 )
-
-        if agent_type == "sequential":
-            for ref in config.agents:
-                if ref not in loaded_agent_names:
-                    location = f" ({config.source_path})" if config.source_path else ""
-                    errors.append(f"Sequential agent '{config.name}'{location} references unknown agent '{ref}'")
 
     for warning in deprecation_warnings:
         first, *rest = warning.split("\n")
@@ -1651,6 +1703,8 @@ def lint(verbose: bool, fix: bool):
     """
     _h1("Lint")
     if fix:
+        from .lint_fix import fix_deprecations
+
         _step("Fixing deprecated settings...")
         report = fix_deprecations()
         for path in report.changed:
@@ -1733,6 +1787,10 @@ class _TestRunSubmissionError(RuntimeError):
         self.exit_code = _test_api_error_exit_code(status_code)
 
 
+def _is_test_suite(path: Path) -> bool:
+    return path.suffix.lower() == ".yaml" and path.parts[0] == "tests" and not _is_under(path, TEST_FILES_PREFIX)
+
+
 def _package_project_for_tests(*, quiet: bool = False) -> tuple[bytes, list[Path], int]:
     """Validate project files and build the gzip tarball used by `/test-runs`.
 
@@ -1742,8 +1800,8 @@ def _package_project_for_tests(*, quiet: bool = False) -> tuple[bytes, list[Path
     """
     if not quiet:
         _step("Validating project files...")
-    tar_data, valid_files = _package_project_files()
-    test_files = [f for f in valid_files if f.parts and f.parts[0] == "tests"]
+    tar_data, valid_files = _package_project_files(include_apps=True, app_sources=False)
+    test_files = [f for f in valid_files if _is_test_suite(f)]
     if not quiet:
         _ok(f"{len(valid_files)} files, {len(test_files)} test file(s)")
         _step("Packaging upload...")
@@ -1894,10 +1952,7 @@ def _discover_test_suites(project_root: Path) -> list[tuple[str, str, "TestFile 
         return suites
     for path in sorted(tests_dir.rglob("*")):
         rel = path.relative_to(project_root)
-        # Hidden files are never uploaded; empty suites are skipped by the runner.
-        if any(part.startswith(".") for part in rel.parts):
-            continue
-        if not path.is_file() or path.suffix.lower() != ".yaml":
+        if excluded_project_path(rel) or not _is_test_suite(rel) or not path.is_file():
             continue
         agent_name = path.stem
         try:
@@ -1907,7 +1962,7 @@ def _discover_test_suites(project_root: Path) -> list[tuple[str, str, "TestFile 
                 continue
             if isinstance(doc, dict) and isinstance(doc.get("agent"), str):
                 agent_name = doc["agent"]
-            parsed = TestFile(**doc)
+            parsed = TestFile.model_validate(doc)
             error = None
         except Exception as e:
             parsed = None
@@ -1925,11 +1980,25 @@ def _test_suite_errors(project_root: Path, agent_names: set[str]) -> tuple[int, 
     except ValueError as e:
         return 0, [str(e)]
     errors: list[str] = []
+    seen_cases: set[tuple[str, str]] = set()
     for path, agent_name, parsed, error in suites:
         if error is not None:
             errors.append(error)
             continue
         for case in parsed.tests:
+            identity = (agent_name, case.name)
+            if identity in seen_cases:
+                errors.append(f"{path}: duplicate test case '{agent_name}/{case.name}'")
+            seen_cases.add(identity)
+            assets = [Path(TEST_FILES_PREFIX) / name for name in case.files]
+            if case.builder:
+                assets.append(Path(TEST_BUILDERS_PREFIX) / f"{case.builder}.py")
+            mocks = case.mocks if case.mocks is not None else parsed.defaults.mocks
+            if mocks:
+                assets.append(Path("tests/mocks") / f"{mocks}.py")
+            for asset in assets:
+                if excluded_project_path(asset) or not (project_root / asset).is_file():
+                    errors.append(f"{path}: test '{case.name}' needs {asset.as_posix()} in the upload")
             if case.app is not None and not (project_root / "apps" / f"{case.app}.yaml").is_file():
                 errors.append(f"{path}: test '{case.name}' runs as a visitor of unknown app '{case.app}'")
         if agent_name in agent_names:
@@ -1942,6 +2011,12 @@ def _test_suite_errors(project_root: Path, agent_names: set[str]) -> tuple[int, 
             message += f". Did you mean {', '.join(repr(m) for m in matches)}?"
         errors.append(message)
     return len(suites), errors
+
+
+def _check_project_suites() -> tuple[int, list[str]]:
+    loader = ProjectLoader(".", validation_only=True)
+    agents = loader.load_agents() if loader.agents_dir.is_dir() else []
+    return _test_suite_errors(Path("."), {agent.config.name for agent in agents})
 
 
 def _compute_local_coverage(project_root: Path) -> dict:
@@ -2012,12 +2087,6 @@ def _compute_local_coverage(project_root: Path) -> dict:
                     ref = refs_by_name.get(ref, ref)
                     if ref in agent_tools:
                         covered.add(ref)
-                        continue
-                    # Fallback: match by short function name (last segment).
-                    for at in agent_tools:
-                        if at.split(".")[-1] == ref.split(".")[-1]:
-                            covered.add(at)
-                            break
 
         if parse_error is not None:
             pct = None
@@ -2118,6 +2187,14 @@ def _render_dashboard_link(project_id: str, deployment_id: str, env_id: str) -> 
 def _run_tests_in_dev_session(client: "httpx.Client", project_id: str, env_id: str) -> None:
     """Run ./tests against the dev session's env. Never calls sys.exit."""
     click.echo()
+    suite_count, errors = _check_project_suites()
+    if errors:
+        for error in errors:
+            _err(error)
+        return
+    if not suite_count:
+        _warn("No test suites found in tests/.")
+        return
     try:
         tar_data, _, n_tests = _package_project_for_tests()
     except ValueError as e:
@@ -2811,9 +2888,7 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
                         path = Path(os.path.abspath(event_path)).relative_to(project_root)
                     except ValueError:
                         continue
-                    if not path.parts or any(part.startswith(".") for part in path.parts):
-                        continue
-                    if "__pycache__" in str(path) or path.suffix == ".pyc":
+                    if not path.parts or excluded_project_path(path):
                         continue
                     if path.parts[0] in (*PROJECT_DIRECTORIES, RETRIEVAL_DIRECTORY) or (
                         not event.is_directory and path == Path("requirements.txt")
@@ -3044,17 +3119,14 @@ def test(env: str | None, filter_name: str | None, coverage: bool, as_json: bool
     if not as_json:
         _h1("Test")
         _step("Checking test suites...")
-    loader = ProjectLoader(".", validation_only=True)
-    try:
-        agent_names = {a.config.name for a in loader.load_agents()}
-    except FileNotFoundError:
-        agent_names = set()
-    suite_count, suite_errors = _test_suite_errors(Path("."), agent_names)
+    suite_count, suite_errors = _check_project_suites()
     if suite_errors:
         for error in suite_errors:
             _err(error)
         _fail_and_exit("Fix the test suites above before running tests. `connic lint` checks the whole project.")
-    if not as_json and suite_count:
+    if not suite_count:
+        _fail_and_exit("No test suites found in tests/.")
+    if not as_json:
         _ok(f"{suite_count} test suite(s) found")
 
     try:
@@ -3418,7 +3490,7 @@ def _choose_deploy_environment(environments: list[dict]) -> dict:
 @click.option("--api-url", envvar="CONNIC_API_URL", default=DEFAULT_API_URL, help="connic API URL")
 @click.option("--api-key", envvar="CONNIC_API_KEY", default=None, help="connic API key")
 @click.option("--project-id", envvar="CONNIC_PROJECT_ID", default=None, help="connic project ID")
-@click.option("--skip-tests", is_flag=True, help="Skip the test phase even if tests/ exists.")
+@click.option("--skip-tests", is_flag=True, help="Skip deployment tests. Requires deployments.override.")
 def deploy(
     env: str | None,
     list_environments: bool,
