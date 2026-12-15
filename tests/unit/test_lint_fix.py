@@ -182,5 +182,21 @@ def test_lint_fix_replaces_deprecated_agent_settings(tmp_path, monkeypatch):
     assert "database" not in agent and "oauth" not in agent["mcp_servers"][0]
 
 
+def test_lint_fix_refuses_an_external_agents_directory(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    write_agent(tmp_path, "order-processor", "database: {collections: {orders: {prevent_delete: true}}}")
+    agent = tmp_path / "agents" / "order-processor.yaml"
+    before = agent.read_bytes()
+    (project / "agents").symlink_to(agent.parent, target_is_directory=True)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("CONNIC_NO_UPDATE_CHECK", "1")
+
+    result = CliRunner().invoke(cli.main, ["lint", "--fix"])
+
+    assert agent.read_bytes() == before
+    assert result.exit_code == 1
+
+
 def test_send_tools_are_tools_of_their_type():
     assert {kind: tool for kind, tool in SEND_TOOLS.items() if tool not in TOOL_OPERATIONS.get(kind, ())} == {}

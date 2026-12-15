@@ -1053,3 +1053,22 @@ def test_lint_warns_about_watched_agents_missing_from_agents(tmp_path, capsys):
         "so it never starts the trigger" in output
     )
     assert "'audit-logger' of agent" not in output and "WATCHED_AGENT" not in output
+
+
+def test_lint_bounds_warnings_for_inherited_watched_agents(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CONNIC_NO_UPDATE_CHECK", "1")
+    write_agents(tmp_path)
+    write_file(tmp_path / "connectors" / "ops-watch.yaml", yaml.safe_dump({
+        "type": "connic",
+        "connection": "ops-watch",
+        "triggers": [{"agent": "order-processor", "watched_agents": [f"missing-{i}" for i in range(20)]}],
+        "environments": {f"env-{i}": {} for i in range(20)},
+    }))
+
+    result = CliRunner().invoke(cli.main, ["lint"])
+
+    assert result.exit_code == 0
+    assert 0 < result.output.count("missing-") <= 100

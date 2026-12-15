@@ -25,7 +25,7 @@ from .connector_fields import LEVEL_SECTIONS, split_config
 from .connector_schema import CALL_TYPES, DEV, AgentLink, ConnectorFile
 from .core import AgentConfig
 from .loader import ProjectLoader
-from .project_paths import contained_source
+from .project_paths import contained_source, project_destination
 
 _LEGACY_ACCESS_FIELDS = ("database", "retrieval", "files")
 # The tool each type sends results with, for the types where that's always the same one.
@@ -117,7 +117,7 @@ class _Files:
         for path, (_, _, text) in self._loaded.items():
             rendered = self.render(path)
             if rendered != text:
-                path.write_text(rendered)
+                project_destination(path, self.root).write_text(rendered)
                 changed.append(path.relative_to(self.root).as_posix())
         return sorted(changed)
 
@@ -444,6 +444,7 @@ def fix_deprecations(project_root: str = ".") -> FixReport:
     """Rewrite deprecated settings that have an exact replacement; notes say what's left to do by hand."""
     loader = ProjectLoader(project_root, validation_only=True)
     project = loader.project_root
+    project_destination(loader.agents_dir, project)
     files = _Files(project)
     report = FixReport()
 

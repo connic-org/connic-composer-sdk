@@ -1721,7 +1721,10 @@ def lint(verbose: bool, fix: bool):
         from .lint_fix import fix_deprecations
 
         _step("Fixing deprecated settings...")
-        report = fix_deprecations()
+        try:
+            report = fix_deprecations()
+        except ValueError as e:
+            _fail_and_exit(str(e))
         for path in report.changed:
             _ok(f"Rewrote {path}")
         if not report.changed:
@@ -1957,7 +1960,7 @@ def _discover_test_suites(project_root: Path) -> list[tuple[str, str, "TestFile 
     """
     import yaml as _yaml
 
-    from .test_schema import TestFile
+    from .test_schema import SuiteLoader, TestFile
 
     tests_dir = project_root / "tests"
     if tests_dir.is_symlink():
@@ -1972,7 +1975,7 @@ def _discover_test_suites(project_root: Path) -> list[tuple[str, str, "TestFile 
         agent_name = path.stem
         try:
             with open(contained_source(path, tests_dir)) as f:
-                doc = _yaml.safe_load(f)
+                doc = _yaml.load(f, Loader=SuiteLoader)
             if doc is None:
                 continue
             if isinstance(doc, dict) and isinstance(doc.get("agent"), str):
@@ -2669,7 +2672,7 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
             if error:
                 click.secho(f"  [{stamp}]     ! The runner could not load these files:", fg="yellow", err=True)
                 for line in error.splitlines():
-                    click.echo(f"  [{stamp}]       {line}", err=True)
+                    click.echo(f"  [{stamp}]       {escape_terminal_text(line)}", err=True)
                 click.echo(f"  [{stamp}]     Fix the issue and save to retry...")
             else:
                 click.secho(f"  [{stamp}]     ✓ Runner loaded the changes", fg="green")
@@ -3002,7 +3005,7 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
                             if status_data.get("status") != "active":
                                 click.echo()
                                 status = status_data.get('status')
-                                click.secho(f"  [{time.strftime('%H:%M:%S')}] ! Session ended (status: {status})", fg="yellow")
+                                click.secho(f"  [{time.strftime('%H:%M:%S')}] ! Session ended (status: {escape_terminal_text(str(status))})", fg="yellow")
                                 click.echo("    Session was stopped due to inactivity timeout.")
                                 server_terminated = True
                                 break
@@ -3024,11 +3027,10 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
                         click.echo("    Session was stopped due to inactivity timeout.")
                         server_terminated = True
                         break
-                    elif uploaded.status == "recreate_session":
-                        click.secho(f"  [{time.strftime('%H:%M:%S')}]     ! {uploaded.error}", fg="yellow", err=True)
-                    elif uploaded.status == "failed":
-                        click.secho(f"  [{time.strftime('%H:%M:%S')}]     ! {uploaded.error}", fg="yellow", err=True)
-                        click.echo(f"  [{time.strftime('%H:%M:%S')}]     Fix the issue and save to retry...")
+                    elif uploaded.status in ("recreate_session", "failed"):
+                        click.secho(f"  [{time.strftime('%H:%M:%S')}]     ! {escape_terminal_text(uploaded.error)}", fg="yellow", err=True)
+                        if uploaded.status == "failed":
+                            click.echo(f"  [{time.strftime('%H:%M:%S')}]     Fix the issue and save to retry...")
                     elif uploaded.files_hash and uploaded.files_hash != current_hash:
                         current_hash = uploaded.files_hash
                         click.secho(f"  [{time.strftime('%H:%M:%S')}]     ✓ Uploaded {uploaded.size_bytes} bytes", fg="green")
@@ -3036,7 +3038,7 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
                     elif uploaded.files_hash == current_hash:
                         click.echo(f"  [{time.strftime('%H:%M:%S')}]     No content changes detected")
                     for warning in uploaded.warnings:
-                        click.secho(f"  [{time.strftime('%H:%M:%S')}]     ! {warning}", fg="yellow", err=True)
+                        click.secho(f"  [{time.strftime('%H:%M:%S')}]     ! {escape_terminal_text(warning)}", fg="yellow", err=True)
 
                 # A runner that scaled to zero loads the files on its next run, so stop watching eventually.
                 if awaiting_runner_hash and (time.time() - last_runner_check) >= RUNNER_CHECK_INTERVAL:

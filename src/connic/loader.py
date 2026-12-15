@@ -42,6 +42,8 @@ from .manifest import DeploymentManifest, compile_manifest
 from .project_paths import AUDIO_EXTENSIONS, PROJECT_DIRECTORIES, contained_source, excluded_project_path
 from .terminal import escape_terminal_text
 
+MAX_CONNECTOR_WARNINGS = 100
+
 # List of predefined tool names - SDK knows names only, not implementations
 # Actual implementations are in the runner (backend/app/templates/predefined_tools/)
 PREDEFINED_TOOL_NAMES = {
@@ -553,10 +555,15 @@ class ProjectLoader:
                             "usage agent_tool needs an llm agent"
                         )
                 for trigger in spec["triggers"] if connector.type == "connic" else []:
+                    if len(self._connector_warnings) > MAX_CONNECTOR_WARNINGS:
+                        break
                     for name in textarea_items(trigger["settings"].get("watched_agents")):
                         if "${" not in name and name not in agents_by_name:
+                            if len(self._connector_warnings) == MAX_CONNECTOR_WARNINGS:
+                                self._connector_warnings.append("Further watched agent warnings omitted")
+                                break
                             self._connector_warnings.append(
-                                f"{location}{where}: watched agent '{name}' of agent '{trigger['agent']}' doesn't exist "
+                                f"{location}{where:.200}: watched agent '{name:.200}' of agent '{trigger['agent']:.200}' doesn't exist "
                                 "in agents/, so it never starts the trigger"
                             )
                 for result in spec["results"]:

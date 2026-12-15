@@ -106,6 +106,22 @@ def test_lint_reports_suite_schema_errors(tmp_path, capsys):
     assert "at least 1 item" in err
 
 
+def test_lint_bounds_yaml_alias_expansion_in_suites(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_agent(tmp_path, "order-agent")
+    suite = tmp_path / "tests" / "order-agent.yaml"
+    fields = ", ".join(f"field{i}: value" for i in range(100))
+    template = (
+        f"tests:\n  - name: base\n    payload: read\n    builder_args: &fields {{{fields}}}\n"
+        "  - name: orders\n    payload: lookup\n    builder_args:\n      <<: "
+    )
+    _write(suite, template + "*fields")
+    assert CliRunner().invoke(cli.main, ["lint"]).exit_code == 0
+
+    _write(suite, template + "[" + ", ".join(["*fields"] * 600) + "]")
+    assert CliRunner().invoke(cli.main, ["lint"]).exit_code == 1
+
+
 def test_lint_skips_files_the_test_runner_never_reads(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _write_agent(tmp_path, "order-agent")

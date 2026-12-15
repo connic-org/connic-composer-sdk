@@ -196,6 +196,24 @@ def test_dev_shows_upload_warnings_and_whether_the_runner_loaded_the_upload(dev_
         assert line in output[0]
 
 
+def test_dev_escapes_runner_and_reload_diagnostics(dev_project, monkeypatch):
+    source = dev_project / "agents" / "support.yaml"
+
+    def save(observer):
+        source.write_text(source.read_text() + "\n")
+        observer.emit(FileModifiedEvent(str(source)))
+
+    output = []
+    run_dev(
+        monkeypatch, changes=[save], output=output,
+        upload_fields={"warnings": ["reload\x07"]},
+        status_fields={"runner_files_hash": "hash_2", "runner_error": "runner\x1b[2J"},
+    )
+
+    assert output[0].count(r"reload\x07") == 2
+    assert r"runner\x1b[2J" in output[0]
+
+
 @pytest.mark.parametrize(
     "relative_path",
     [
@@ -405,6 +423,18 @@ def test_dev_uploads_app_files_without_sources_and_builds_apps_locally(app_proje
     assert set(uploads[0]) == {"agents/support.yaml", "apps/portal.yaml"}
     assert app_uploads == [("portal", {"index.html": b"v1\n"})]
     assert "portal → https://portal-1a2b3c4d.connic.app" in output[0]
+
+
+def test_dev_skips_app_upload_through_a_symlinked_output_parent(app_project, monkeypatch):
+    (app_project / "apps" / "portal.yaml").write_text("build: {command: sh build.sh, output: .link/dist}\n")
+    (app_project / "dist").mkdir()
+    (app_project / "dist" / "outside.txt").write_text("outside")
+    (app_project / "apps" / "portal" / ".link").symlink_to(app_project, target_is_directory=True)
+    app_uploads = []
+
+    run_dev(monkeypatch, app_uploads=app_uploads)
+
+    assert app_uploads == []
 
 
 def test_dev_rebuilds_apps_only_when_their_sources_change(app_project, monkeypatch):

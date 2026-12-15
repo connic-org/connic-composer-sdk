@@ -159,12 +159,43 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Literal, Optional, Union
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .app_schema import APP_KEY_PATTERN
 
 # Tool-call expectation: either a bare tool name (= called at least once) or
 # a one-key mapping ``{tool_name: <expression>}`` (mirrors the YAML pattern
 # used by ``approval.tools``). YAML parses the mapping form into a dict.
 ToolCallExpectation = Union[str, Dict[str, str]]
+
+
+class SuiteLoader(yaml.SafeLoader):
+    """Bound the work of expanding aliases before PyYAML flattens merge keys."""
+
+    def __init__(self, stream):
+        super().__init__(stream)
+        self._anchor_sizes = {}
+        self._nodes = 0
+        self._alias_nodes = 0
+
+    def compose_node(self, parent, index):
+        event = self.peek_event()
+        start = self._nodes
+        node = super().compose_node(parent, index)
+        if isinstance(event, yaml.AliasEvent):
+            if event.anchor not in self._anchor_sizes:
+                raise yaml.YAMLError("Recursive YAML aliases are not allowed in test suites")
+            size = self._anchor_sizes[event.anchor]
+            self._alias_nodes += size
+            if self._alias_nodes > 100_000:
+                raise yaml.YAMLError("YAML aliases expand to more than 100,000 nodes in the test suite")
+            self._nodes += size
+        else:
+            self._nodes += 1
+            if event.anchor is not None:
+                self._anchor_sizes[event.anchor] = self._nodes - start
+        return node
 
 
 class TestApprovalDecision(BaseModel):
@@ -627,6 +658,13 @@ class TestCase(BaseModel):
         for entry in v:
             if not isinstance(entry, str) or not entry:
                 raise ValueError("expected_tool_call_order entries must be non-empty strings.")
+        return v
+
+    @field_validator("app")
+    @classmethod
+    def _validate_app(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and not APP_KEY_PATTERN.fullmatch(v):
+            raise ValueError("app must be an app key")
         return v
 
     @field_validator("files")

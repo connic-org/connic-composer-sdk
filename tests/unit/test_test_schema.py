@@ -518,6 +518,14 @@ def test_test_case_resolves_app_visitor():
     })
 
 
+def test_test_case_rejects_app_paths_before_file_lookup():
+    with pytest.raises(ValidationError) as error:
+        ConnicTestFile.model_validate({"tests": [{
+            "name": "visitor", "payload": "hi", "app": "//example.invalid/share/portal", "end_user": {"id": "42"},
+        }]})
+    assert error.value.errors()[0]["loc"] == ("tests", 0, "app")
+
+
 @pytest.mark.parametrize(
     "visitor",
     [{"app": "portal"}, {"end_user": {"id": "customer-42"}}],
