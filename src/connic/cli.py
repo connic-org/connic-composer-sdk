@@ -52,6 +52,7 @@ from .update_check import (
     print_update_hint,
     update_sdk,
 )
+from .workflow import normalize_steps
 
 DEFAULT_API_URL = os.environ.get("CONNIC_API_URL", "https://api.connic.co/v1")
 DEFAULT_BASE_URL = os.environ.get("CONNIC_BASE_URL", "https://connic.co")
@@ -1390,6 +1391,19 @@ def update(check: bool, sdk_only: bool, skill_only: bool, enable_reminders: bool
     _done("Updates complete.")
 
 
+def _workflow_step_label(step: dict) -> str:
+    if "choose" in step:
+        return "choose(" + " | ".join(_workflow_step_label(branch) for branch in step["choose"]) + ")"
+    if "stop" in step:
+        return f"stop [if: {step['stop']['condition']}]"
+    label = step["agent"]
+    if "id" in step:
+        label += f" [id: {step['id']}]"
+    if "condition" in step:
+        label += f" [if: {step['condition']}]"
+    return label
+
+
 def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".") -> bool:
     """Run project validation. Returns True on success, False on failure.
 
@@ -1605,7 +1619,7 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
     for agent in agents:
         config = agent.config
         agent_type = config.type.value if hasattr(config.type, 'value') else str(config.type)
-        type_label = {"llm": "🧠 LLM", "sequential": "🔗 Sequential", "tool": "🔧 Tool"}.get(agent_type, agent_type)
+        type_label = {"llm": "🧠 LLM", "sequential": "🔗 Workflow", "workflow": "🔗 Workflow", "tool": "🔧 Tool"}.get(agent_type, agent_type)
 
         click.echo(escape_terminal_text(f"  ┌─ {config.name} [{type_label}]"))
         if config.source_path:
@@ -1620,8 +1634,9 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
                 click.echo(escape_terminal_text(f"  │  Fallback Model: {config.fallback_model}"))
             if verbose:
                 click.echo(f"  │  Temperature: {config.temperature}")
-        elif agent_type == "sequential":
-            click.echo(escape_terminal_text(f"  │  Chain: {' → '.join(config.agents)}"))
+        elif agent_type in ("workflow", "sequential"):
+            for index, step in enumerate(normalize_steps(config.steps or config.agents), 1):
+                click.echo(escape_terminal_text(f"  │  Step {index}: {_workflow_step_label(step)}"))
         elif agent_type == "tool":
             click.echo(escape_terminal_text(f"  │  Tool: {config.tool_name}"))
 
@@ -1662,7 +1677,7 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
                         f"{bridge_suffix}{condition_suffix}{optional_suffix}{credential_suffix}"
                     ))
 
-        if agent_type == "sequential":
+        if agent_type in ("workflow", "sequential"):
             for ref in config.agents:
                 if ref not in loaded_agent_names:
                     click.echo(escape_terminal_text(f"  │  ✗ Unknown agent: '{ref}'"))
@@ -2025,7 +2040,7 @@ def _compute_local_coverage(project_root: Path) -> dict:
     Each agent contributes equally to the overall percentage. Per agent:
       - covered / total tools, where a tool counts as covered if it appears
         at least once across that agent's `expected_tool_calls`.
-      - Agents with no tools (e.g. sequential): 100% if a test file exists, else 0%.
+      - Agents with no tools (e.g. workflows): 100% if a test file exists, else 0%.
       - Agents with no test file: 0%.
 
     Auto-injected discovery markers (`search_tools`, `use_tool`) are excluded

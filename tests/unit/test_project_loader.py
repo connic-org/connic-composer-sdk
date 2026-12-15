@@ -1692,30 +1692,32 @@ def test_tool_agent_rejects_invalid_function_signature(
 # Sequential agent
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("validation_only", [False])
-def test_sequential_agents_reject_indirect_dependency_cycle(tmp_path, validation_only):
+@pytest.mark.parametrize("workflow", [False, True])
+def test_sequential_agents_reject_indirect_dependency_cycle(tmp_path, workflow):
     for name, dependency in (
         ("collect-order", "price-order"),
         ("price-order", "confirm-order"),
         ("confirm-order", "collect-order"),
     ):
+        conditional = workflow and name == "confirm-order"
+        chain = f"steps: [{{{dependency}: input.retry}}]" if conditional else f"agents: [{dependency}]"
         write_file(
             tmp_path / "agents" / f"{name}.yaml",
             f"""
             version: "1.0"
             name: {name}
-            type: sequential
+            type: {"workflow" if conditional else "sequential"}
             description: "Run the {name} stage"
-            agents:
-              - {dependency}
+            {chain}
             """,
         )
 
-    loader = ProjectLoader(str(tmp_path), validation_only=validation_only)
+    loader = ProjectLoader(str(tmp_path))
     loader.load_agents()
 
+    kind = "Workflow" if workflow else "Sequential"
     assert loader._load_errors == [
-        "Sequential agent dependency cycle detected: collect-order -> price-order -> confirm-order -> collect-order"
+        f"{kind} agent dependency cycle detected: collect-order -> price-order -> confirm-order -> collect-order"
     ]
 
 

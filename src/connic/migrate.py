@@ -883,11 +883,11 @@ def _extract_adk_agents(module_info: ModuleInfo, module_lookup: ModuleLookup) ->
         )
         agent_type = "llm"
         if call_name in {"SequentialAgent", "ParallelAgent", "LoopAgent"} and sub_agents:
-            agent_type = "sequential"
+            agent_type = "workflow"
             if call_name != "SequentialAgent":
-                notes.append(f"Original ADK agent used {call_name}; migrated as a sequential connic agent for review.")
+                notes.append(f"Original ADK agent used {call_name}. Review the connic workflow, which runs each step once in order.")
         elif sub_agents and not model:
-            agent_type = "sequential"
+            agent_type = "workflow"
             notes.append("ADK sub_agents were migrated as a sequential connic workflow.")
         elif sub_agents:
             notes.append(
@@ -966,11 +966,11 @@ def _extract_adk_yaml_agents(yaml_files: list[Path]) -> list[AgentCandidate]:
         agent_class = raw_agent_class.rsplit(".", 1)[-1] if isinstance(raw_agent_class, str) else None
         workflow_classes = {"SequentialAgent", "ParallelAgent", "LoopAgent"}
         is_llm_with_children = bool(agent_refs) and (agent_class in {"Agent", "LlmAgent"} or model)
-        agent_type = "llm" if is_llm_with_children or not agent_refs else "sequential"
+        agent_type = "llm" if is_llm_with_children or not agent_refs else "workflow"
         if agent_class in workflow_classes:
-            agent_type = "sequential"
+            agent_type = "workflow"
             if agent_class != "SequentialAgent":
-                notes.append(f"Original ADK YAML agent used {agent_class}; migrated as a sequential connic agent for review.")
+                notes.append(f"Original ADK YAML agent used {agent_class}. Review the connic workflow, which runs each step once in order.")
         elif agent_refs and agent_type == "llm":
             notes.append(
                 "Mapped ADK sub_agents to connic trigger_agent for delegation. "
@@ -1611,8 +1611,8 @@ def _render_agent_yaml(agent: AgentCandidate) -> str:
             tool_refs = [tool.ref for tool in agent.tool_candidates if tool.ref]
             if tool_refs:
                 data["tools"] = tool_refs
-    elif agent.agent_type == "sequential":
-        data["agents"] = agent.agent_ref_keys or []
+    elif agent.agent_type == "workflow":
+        data["steps"] = agent.agent_ref_keys or []
     else:
         data["model"] = agent.model or MIGRATION_DEFAULT_MODEL
         data["system_prompt"] = agent.system_prompt or MIGRATION_DEFAULT_PROMPT
@@ -1653,7 +1653,7 @@ def _build_migration_candidates(source_root: Path) -> tuple[str, list[str], list
     _dedupe_agent_names(candidates)
     valid_names = {agent.name for agent in candidates}
     for agent in candidates:
-        if agent.agent_type == "sequential":
+        if agent.agent_type == "workflow":
             filtered_refs = []
             for ref in agent.agent_ref_keys:
                 if ref in valid_names and ref != agent.name:

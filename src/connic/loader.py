@@ -161,8 +161,8 @@ def _agent_limit_errors(agent: Agent) -> List[str]:
         errors.append(
             f"Agent '{name}' exceeds tools limit: {tools_count} tools configured (max: {MAX_TOOLS_PER_AGENT})"
         )
-    if config.concurrency and config.type == AgentType.SEQUENTIAL:
-        errors.append(f"Agent '{name}' concurrency rules are not supported on sequential agents")
+    if config.concurrency and config.type in (AgentType.SEQUENTIAL, AgentType.WORKFLOW):
+        errors.append(f"Agent '{name}' concurrency rules are not supported on {config.type.value} agents")
     if config.database and config.database.collections is not None:
         collections = config.database.collections
         if len(collections) > MAX_ACCESS_ENTRIES:
@@ -399,32 +399,33 @@ class ProjectLoader:
 
         for agent in agents:
             config = agent.config
-            if config.type == AgentType.SEQUENTIAL:
+            if config.type in (AgentType.SEQUENTIAL, AgentType.WORKFLOW):
                 for ref in config.agents:
                     if ref not in loaded_names:
                         location = f" ({config.source_path})" if config.source_path else ""
                         self._load_errors.append(
-                            f"Sequential agent '{config.name}'{location} references unknown agent '{ref}'"
+                            f"{config.type.value.capitalize()} agent '{config.name}'{location} references unknown agent '{ref}'"
                         )
 
-        cycle = self._find_sequential_dependency_cycle(agents)
+        cycle = self._find_workflow_dependency_cycle(agents)
         if cycle:
+            kind = "Workflow" if any(a.config.type == AgentType.WORKFLOW and a.config.name in cycle for a in agents) else "Sequential"
             self._load_errors.append(
-                "Sequential agent dependency cycle detected: " + " -> ".join(cycle)
+                f"{kind} agent dependency cycle detected: " + " -> ".join(cycle)
             )
 
         return agents
 
     @staticmethod
-    def _find_sequential_dependency_cycle(agents: List[Agent]) -> Optional[List[str]]:
-        sequential_agents = {
+    def _find_workflow_dependency_cycle(agents: List[Agent]) -> Optional[List[str]]:
+        workflows = {
             agent.config.name: agent.config
             for agent in agents
-            if agent.config.type == AgentType.SEQUENTIAL
+            if agent.config.type in (AgentType.SEQUENTIAL, AgentType.WORKFLOW)
         }
         graph = {
-            name: [ref for ref in config.agents if ref in sequential_agents]
-            for name, config in sequential_agents.items()
+            name: [ref for ref in config.agents if ref in workflows]
+            for name, config in workflows.items()
         }
         states: Dict[str, int] = {}
         path: List[str] = []
@@ -1118,8 +1119,6 @@ class ProjectLoader:
                 tools.append(self._create_predefined_tool_marker("search_tools"))
             if "use_tool" not in existing_names:
                 tools.append(self._create_predefined_tool_marker("use_tool"))
-
-        # Sequential agents don't need tools - they orchestrate other agents
 
         return Agent(config=config, tools=tools, discoverable_tools=discoverable_tools)
 

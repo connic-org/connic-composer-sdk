@@ -152,8 +152,8 @@ def _rule_text(value: Any) -> Any:
 Rule = Annotated[str, BeforeValidator(_rule_text)]
 
 
-def _depth(node: ast.AST) -> int:
-    return 1 + max((_depth(child) for child in ast.iter_child_nodes(node)), default=0)
+def _depth(node: ast.AST, depth: int) -> int:
+    return max((_depth(child, depth + 1) for child in ast.iter_child_nodes(node)), default=depth)
 
 
 def _is_literal_singleton(node: ast.AST) -> bool:
@@ -164,7 +164,8 @@ def _is_literal_singleton(node: ast.AST) -> bool:
 
 def _check_rule(
     rule: str, path: str, allowed: AbstractSet[str], known: AbstractSet[str] = _RESERVED_LOOKUP_NAMES,
-) -> None:
+    *, access_rule: bool = True,
+) -> ast.expr:
     """Check a rule against connic's condition grammar and the names it may use."""
     if len(rule) > _MAX_RULE_LENGTH:
         raise ValueError(f"{path}: rules are limited to {_MAX_RULE_LENGTH} characters")
@@ -172,8 +173,10 @@ def _check_rule(
         tree = ast.parse(rule.strip(), mode="eval")
     except SyntaxError as exc:
         raise ValueError(f"{path}: {exc.msg}") from None
-    nodes = list(ast.walk(tree))
-    if len(nodes) > _MAX_RULE_NODES or _depth(tree) > _MAX_RULE_DEPTH:
+    # Access rules count the Expression wrapper. The runner starts at the body at depth zero.
+    root = tree if access_rule else tree.body
+    nodes = list(ast.walk(root))
+    if len(nodes) > _MAX_RULE_NODES or _depth(root, 1 if access_rule else 0) > _MAX_RULE_DEPTH:
         raise ValueError(f"{path}: rule is too complex")
     for node in nodes:
         if not isinstance(node, _RULE_NODES):
@@ -184,11 +187,12 @@ def _check_rule(
             if node.id in known:
                 raise ValueError(f"{path}: '{node.id}' isn't available here; use {', '.join(sorted(allowed))}")
             raise ValueError(f"{path}: unknown name '{node.id}'")
-        if isinstance(node, ast.Compare):
+        if access_rule and isinstance(node, ast.Compare):
             operands = [node.left, *node.comparators]
             for index, op in enumerate(node.ops):
                 if isinstance(op, (ast.Is, ast.IsNot)) and not any(map(_is_literal_singleton, operands[index:index + 2])):
                     raise ValueError(f"{path}: use is and is not only with null, true or false")
+    return tree.body
 
 
 class AppBuild(BaseModel):

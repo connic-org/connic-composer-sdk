@@ -169,7 +169,37 @@ See [Agent Configuration](https://connic.co/docs/v1/build/agent-configuration) f
 
 - `llm`: an LLM-driven agent with prompts, tools, MCP servers, schemas, and guardrails
 - `tool`: a direct wrapper around a Python tool
-- `sequential`: a pipeline that executes multiple agents in order
+- `workflow`: a series of steps that can skip agents, select a branch or return a result early
+
+### Workflows
+
+The first step receives the original request. Each subsequent step receives the last completed agent's output unless it defines a custom `input`. A skipped step leaves the current input unchanged.
+
+```yaml
+version: "1.0"
+name: support
+type: workflow
+description: "Route a ticket and draft a reply"
+steps:
+  - agent: classify-ticket
+    id: ticket
+  - stop: input.is_spam is true
+  - account-lookup: context.is_premium is true
+  - choose:
+      - billing: steps.ticket.output.category == 'billing'
+      - general-support
+  - agent: draft-reply
+    input:
+      request: original_input
+      classification: steps.ticket.output
+      analysis: input
+```
+
+`stop` returns the current input when the classifier flags spam. For other tickets, the workflow checks the premium flag in its own `context`. The branch uses the classifier's saved result even when the account lookup ran. `choose` runs the first matching agent and requires an unconditional fallback at the end.
+
+A step defaults to its agent name. Set an `id` to distinguish repeated calls. For names with hyphens, use bracket notation such as `steps['account-lookup'].status`. A skipped step has status `skipped` and a null output.
+
+Existing `type: sequential` agents with `agents:` still run. To use workflow conditions, change the type to `workflow` and rename `agents:` to `steps:`. A workflow's `steps` list replaces any list inherited from `_defaults.yaml`. Run `connic lint` to check the agent names, conditions and step references.
 
 ### Tools
 
@@ -360,6 +390,7 @@ Run `connic <command> --help` for flags and examples.
 - missing required agent fields
 - unresolved tool references
 - duplicate agent names
+- invalid workflow conditions, branches or step references
 - schema and middleware loading problems
 - connector files in `connectors/` with invalid settings, settings at the wrong level, or entries for missing agents
 - `connector:<key>.<tool>` references to tools the connector's type doesn't have

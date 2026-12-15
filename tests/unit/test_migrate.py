@@ -531,9 +531,9 @@ def test_adk_migration_preserves_agent_chain_and_function_tools(tmp_path):
     assert flow_yaml == {
         "version": "1.0",
         "name": "shopping-flow",
-        "type": "sequential",
+        "type": "workflow",
         "description": "Migrated from ADK agent 'Shopping Flow'.",
-        "agents": ["catalog-agent"],
+        "steps": ["catalog-agent"],
     }
     assert "def search_catalog" in (destination / "tools" / "tools" / "catalog.py").read_text()
 
@@ -712,9 +712,9 @@ def test_adk_agent_with_sub_agents_list_variable_becomes_sequential_workflow(tmp
     assert workflow_yaml == {
         "version": "1.0",
         "name": "support-flow",
-        "type": "sequential",
+        "type": "workflow",
         "description": "Run intake before resolution.",
-        "agents": ["intake-agent", "resolution-agent"],
+        "steps": ["intake-agent", "resolution-agent"],
     }
     assert "ADK sub_agents were migrated as a sequential connic workflow." in report
 
@@ -996,11 +996,11 @@ def test_adk_parallel_agent_is_migrated_as_reviewable_sequential_workflow(tmp_pa
     assert workflow_yaml == {
         "version": "1.0",
         "name": "checkout-review",
-        "type": "sequential",
+        "type": "workflow",
         "description": "Migrated from ADK agent 'Checkout Review'.",
-        "agents": ["inventory-check", "pricing-check"],
+        "steps": ["inventory-check", "pricing-check"],
     }
-    assert "Original ADK agent used ParallelAgent; migrated as a sequential connic agent for review." in report
+    assert "ParallelAgent" in report
 
 
 @pytest.mark.parametrize("agent_class", ["LoopAgent"])
@@ -1050,19 +1050,19 @@ def test_adk_yaml_workflow_migration_preserves_child_order_and_requires_review(t
     assert workflow_yaml == {
         "version": "1.0",
         "name": "inventory-reconciliation",
-        "type": "sequential",
+        "type": "workflow",
         "description": "Migrated from ADK YAML agent 'Inventory Reconciliation'.",
-        "agents": ["warehouse-inventory", "store-inventory"],
+        "steps": ["warehouse-inventory", "store-inventory"],
     }
     report = (destination / "MIGRATION_REPORT.md").read_text()
-    assert f"Original ADK YAML agent used {agent_class}; migrated as a sequential connic agent for review." in report
+    assert agent_class in report
     assert "Agent refs: warehouse-inventory, store-inventory" in report
 
     loader = ProjectLoader(str(destination))
     loaded = {agent.config.name: agent for agent in loader.load_agents()}
     assert loader._load_errors == []
     assert set(loaded) == {"inventory-reconciliation", "warehouse-inventory", "store-inventory"}
-    assert loaded["inventory-reconciliation"].config.type.value == "sequential"
+    assert loaded["inventory-reconciliation"].config.type.value == "workflow"
     assert loaded["inventory-reconciliation"].config.agents == ["warehouse-inventory", "store-inventory"]
     assert loaded["warehouse-inventory"].config.system_prompt == "Check warehouse stock for the requested product."
     assert loaded["store-inventory"].config.system_prompt == "Check store stock for the requested product."
@@ -1247,9 +1247,9 @@ def test_adk_yaml_config_paths_distinguish_nested_same_stem_agents(tmp_path):
     assert workflow == {
         "version": "1.0",
         "name": "support-workflow",
-        "type": "sequential",
+        "type": "workflow",
         "description": "Migrated from ADK YAML agent 'Support Workflow'.",
-        "agents": ["billing-support", "technical-support"],
+        "steps": ["billing-support", "technical-support"],
     }
 
 

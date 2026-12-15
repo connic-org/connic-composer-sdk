@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, List, Literal, Optional, Union
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator, model_validator
 
 from .app_schema import (
     _RESERVED_LOOKUP_NAMES,
@@ -18,12 +18,14 @@ from .app_schema import (
     check_lookups,
     normalize_folders,
 )
+from .workflow import workflow_agents
 
 
 class AgentType(str, Enum):
     """Agent execution type."""
     LLM = "llm"           # Standard LLM agent (default)
-    SEQUENTIAL = "sequential"  # Chain of agents
+    WORKFLOW = "workflow"
+    SEQUENTIAL = "sequential"  # Legacy chain of agents
     TOOL = "tool"         # Direct tool execution
 
 
@@ -256,7 +258,7 @@ class RetryOptions(BaseModel):
     max_delay: int = Field(default=30, ge=1, le=300, description="Maximum generated backoff in seconds (max: 300s)")
     rerun_middleware: bool = Field(
         default=False,
-        description="Re-execute 'before' middleware for tool and sequential operation retries; ignored by LLM agents",
+        description="Re-execute 'before' middleware on tool and workflow retries. Ignored by LLM agents.",
     )
 
 
@@ -1305,8 +1307,8 @@ class AgentConfig(BaseModel):
     tools: List[Any] = Field(default_factory=list, description="List of tools the agent can use. Each is a string (always available) or a mapping {tool_ref: condition_expression}. Tool refs must use the exact module path under tools/, such as module.function or directory.module.function. Tools of a connector are connector:<key>.<tool>, such as connector:support-bot.get_chat, or connector:<key>.* for all of them; the model sees them as <key>__<tool>.")
     discoverable_tools: List[Any] = Field(default_factory=list, description="Tools indexed for on-demand discovery via search_tools. Same syntax as tools, including connector:<key>.<tool>. These are not loaded into the LLM context upfront; the agent finds them by calling search_tools with a natural language query.")
 
-    # Sequential agent fields (required when type=sequential)
-    agents: List[str] = Field(default_factory=list, description="List of agent names to execute in sequence")
+    steps: List[JsonValue] = Field(default_factory=list, description="Workflow steps, including conditional agents, choose and stop")
+    agents: List[str] = Field(default_factory=list, description="Child agent names in dispatch order. Derived from steps for workflows.")
     
     # Tool agent fields (required when type=tool)
     tool_name: Optional[str] = Field(default=None, description="Tool to execute for tool-type agents using the exact module path under tools/ (module.function or directory.module.function)")
@@ -1578,6 +1580,8 @@ class AgentConfig(BaseModel):
     @model_validator(mode='after')
     def validate_type_requirements(self):
         """Validate that required fields are present based on agent type."""
+        if self.steps and self.type != AgentType.WORKFLOW:
+            raise ValueError("steps requires type: workflow")
         if self.approval and self.approval.inputs and self.type != AgentType.LLM:
             raise ValueError("approval.inputs is only supported for LLM agents")
         if self.voice_config is not None and self.type != AgentType.LLM:
@@ -1612,10 +1616,17 @@ class AgentConfig(BaseModel):
                 for key, tool_ref in (self.voice_config.keypad or {}).items():
                     if tool_ref not in listed:
                         raise ValueError(f"voice_config.keypad key '{key}' must reference a tool listed in tools")
-        elif self.type == AgentType.SEQUENTIAL:
+        elif self.type in (AgentType.WORKFLOW, AgentType.SEQUENTIAL):
             if self.context_compression:
                 raise ValueError("context_compression is only supported for LLM agents")
-            if not self.agents:
+            if self.type == AgentType.WORKFLOW:
+                if not self.steps:
+                    raise ValueError("Workflow agents require a non-empty 'steps' list")
+                names = workflow_agents(self.steps)
+                if self.agents and self.agents != names:
+                    raise ValueError("Workflow agents use 'steps' instead of 'agents'")
+                self.agents = names
+            elif not self.agents:
                 raise ValueError("Sequential agents require 'agents' list to be defined")
         elif self.type == AgentType.TOOL:
             if self.context_compression:

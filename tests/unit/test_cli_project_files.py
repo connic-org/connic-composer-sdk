@@ -1638,7 +1638,14 @@ def test_lint_command_lists_connector_tool_refs_it_cannot_check(tmp_path, monkey
     ) in result.output
 
 
-def test_lint_command_reports_unknown_sequential_agent_reference(tmp_path, monkeypatch):
+@pytest.mark.parametrize("definition", [
+    pytest.param("type: sequential\nagents:\n  - intake-agent\n  - missing-agent\n", id="sequential"),
+    pytest.param(
+        "type: workflow\nsteps:\n  - stop: input.done\n  - choose:\n      - missing-agent: input.vip\n      - intake-agent\n",
+        id="conditional-branch",
+    ),
+])
+def test_lint_command_reports_unknown_sequential_agent_reference(tmp_path, monkeypatch, definition):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "print_update_hint", lambda: None)
     (tmp_path / "agents").mkdir()
@@ -1646,10 +1653,7 @@ def test_lint_command_reports_unknown_sequential_agent_reference(tmp_path, monke
         'version: "1.0"\n'
         "name: support-workflow\n"
         "description: Run support steps in order\n"
-        "type: sequential\n"
-        "agents:\n"
-        "  - intake-agent\n"
-        "  - missing-agent\n"
+        + definition
     )
     (tmp_path / "agents" / "intake.yaml").write_text(
         'version: "1.0"\n'

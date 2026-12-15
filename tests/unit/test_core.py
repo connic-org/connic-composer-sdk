@@ -5,6 +5,7 @@ import warnings
 import pytest
 
 from connic.core import (
+    Agent,
     AgentConfig,
     ApprovalConfig,
     ApprovalInput,
@@ -16,7 +17,6 @@ from connic.core import (
     Tool,
     model_choices,
 )
-
 
 # ---------------------------------------------------------------------------
 # SessionConfig validation
@@ -155,6 +155,52 @@ def test_agent_config_sequential_requires_agents():
         AgentConfig(
             version="1.0", name="seq", description="seq", type="sequential",
         )
+
+
+def test_agent_config_workflow_keeps_definitions_and_child_dispatch_order():
+    steps = [
+        "lookup-customer",
+        {"stop": False},
+        {"choose": [
+            {"agent": "review", "id": "premium", "condition": "input.is_premium is true and context.blocked is not true"},
+            {"agent": "review", "id": "standard"},
+        ]},
+        {"stop": {"condition": "context.dry_run", "output": "steps['lookup-customer'].output"}},
+        {"enrich": "steps.standard.status == 'skipped'"},
+        {"agent": "send", "input": {"data": ["steps.premium.output", "original_input.items[0]", None, False]}},
+        {"audit": False},
+        "audit",
+    ]
+    config = AgentConfig(version="1.0", name="support", description="Support", type="workflow", steps=steps)
+
+    reloaded = Agent.model_validate_json(Agent(config=config).model_dump_json()).config
+    assert reloaded.steps == steps
+    assert reloaded.agents == ["lookup-customer", "review", "review", "enrich", "send", "audit", "audit"]
+
+
+@pytest.mark.parametrize("steps", [
+    pytest.param([], id="empty-workflow"),
+    pytest.param([{"condition": "input.premium"}], id="missing-agent"),
+    pytest.param([{"agent": "review", "conditon": "input.premium"}], id="misspelled-condition"),
+    pytest.param([{"stop": {"output": "input"}}], id="stop-without-condition"),
+    pytest.param([{"choose": []}], id="empty-choice"),
+    pytest.param([{"choose": [{"review": "context.premium"}]}], id="missing-fallback"),
+    pytest.param([{"choose": ["review", "audit"]}], id="early-fallback"),
+    pytest.param([{"review": "context.premium ?"}], id="invalid-syntax"),
+    pytest.param([{"review": "input.get('premium')"}], id="unsupported-call"),
+    pytest.param([{"review": "output.valid"}], id="unknown-root"),
+    pytest.param(["review", {"choose": [{"agent": "audit", "id": "review"}]}], id="duplicate-id"),
+    pytest.param(["review", "review", {"stop": "steps.review.output.valid"}], id="ambiguous-result"),
+    pytest.param([{"stop": {"condition": "input.valid", "output": {"a": ["steps.missing.output"]}}}], id="unknown-result"),
+    pytest.param([{"review": "steps.later.output.valid"}, "later"], id="forward-reference"),
+    pytest.param([{"choose": [{"review": "input.valid"}, {"agent": "audit", "input": "steps.review.output"}]}], id="sibling-result"),
+    pytest.param(["review", {"stop": "steps.review.score"}], id="unknown-result-field"),
+    pytest.param([{"agent": "review", "input": "input.value > 1"}], id="input-expression"),
+    pytest.param([{"agent": "review", "input": "input[context.key]"}], id="dynamic-input-path"),
+])
+def test_agent_config_rejects_invalid_workflow(steps):
+    with pytest.raises(ValueError):
+        AgentConfig(version="1.0", name="support", description="Support", type="workflow", steps=steps)
 
 
 def test_agent_config_tool_requires_tool_name():
