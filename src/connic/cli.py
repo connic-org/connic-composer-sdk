@@ -2371,8 +2371,8 @@ def _build_app(key: str, build: AppBuild) -> bytes:
     )
     if result.returncode != 0:
         raise ValueError(f"`{build.command}` exited with code {result.returncode}\n{result.stdout.strip()}")
-    output = app_dir / build.output
-    if not output.is_dir() or output.is_symlink():
+    output = project_destination(app_dir / build.output, app_dir)
+    if not output.is_dir():
         raise ValueError(f"The build didn't create {output}/")
 
     buffer = io.BytesIO()
@@ -3413,7 +3413,7 @@ def _local_manifest(root: Path, environment: str | None):
             raise click.ClickException("Invalid test suites. Run connic lint locally for details.")
         if _project_files_changed(states):
             raise click.ClickException("Project files changed during validation. Run connic plan again.")
-        return loader.compile_manifest(agents, connectors, apps, file_hashes)
+        return loader.compile_manifest(agents, connectors, apps, file_hashes), loader._app_warnings
 
 
 @main.command()
@@ -3428,11 +3428,11 @@ def plan(env: str | None, against: Path | None, as_json: bool):
     """
     source = "project"
     try:
-        manifest = _local_manifest(Path.cwd(), env)
+        manifest, warnings = _local_manifest(Path.cwd(), env)
         previous = None
         if against is not None:
             source = "baseline"
-            previous = _local_manifest(against, env)
+            previous, _ = _local_manifest(against, env)
     except (OSError, ValueError, click.ClickException) as exc:
         message = exc.message if isinstance(exc, click.ClickException) else "Cannot read project files. Run connic lint locally for details."
         if as_json:
@@ -3445,6 +3445,8 @@ def plan(env: str | None, against: Path | None, as_json: bool):
         click.echo(json.dumps(preview, sort_keys=True))
         return
     _h1("Local deployment plan")
+    for warning in warnings:
+        _warn(warning)
     _info(f"Manifest {manifest.digest}")
     if previous:
         for change in preview["changes"]:

@@ -587,8 +587,10 @@ def test_loader_checks_instance_only_apps_and_the_apps_agents_publish(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("declared", [False, True], ids=["no-apps-directory", "excluded-environment"])
-def test_plan_rejects_unavailable_app_on_nested_agent(tmp_path, monkeypatch, declared):
+@pytest.mark.parametrize(
+    ("declared", "exit_code"), [(False, 1), (True, 0)], ids=["no-apps-directory", "excluded-environment"],
+)
+def test_plan_checks_the_apps_of_a_nested_agent_against_the_environment(tmp_path, monkeypatch, declared, exit_code):
     monkeypatch.chdir(tmp_path)
     write_file(
         tmp_path / "agents" / "billing" / "assistant.yaml",
@@ -603,9 +605,12 @@ def test_plan_rejects_unavailable_app_on_nested_agent(tmp_path, monkeypatch, dec
     )
     if declared:
         write_file(tmp_path / "apps" / "portal.yaml", "instances_only: true\nenvironments: {Production: null}")
-        assert CliRunner().invoke(cli.main, ["plan", "--env", "Production"]).exit_code == 0
+        production = CliRunner().invoke(cli.main, ["plan", "--env", "Production"])
+        assert production.exit_code == 0 and "isn't deployed" not in production.output
     result = CliRunner().invoke(cli.main, ["plan", "--env", "Staging"])
-    assert result.exit_code == 1
+    assert result.exit_code == exit_code
+    warning = "agents/billing/assistant.yaml: apps: app 'portal' isn't deployed to Staging, so the agent can't publish to it there"
+    assert (warning in result.output) == declared
 
 
 def test_loader_reports_invalid_rules_with_the_file(tmp_path):

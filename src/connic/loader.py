@@ -280,6 +280,8 @@ class ProjectLoader:
         self._connector_tool_warnings: List[str] = []
         # Warnings for connector files, such as watched agents that aren't in agents/
         self._connector_warnings: List[str] = []
+        # Warnings for agents' apps entries whose app isn't deployed to the environment
+        self._app_warnings: List[str] = []
 
         self._api_spec_tools: Dict[str, Dict[str, Any]] = api_spec_tools or {}
         # Types of the environment's connectors by key; None checks connector: refs against connectors/ only
@@ -734,7 +736,10 @@ class ProjectLoader:
                 if app is None:
                     self._load_errors.append(f"{location}: apps: app '{entry.app}' isn't in apps/")
                 elif self._environment is not None and app.for_environment(self._environment, dev=self._dev) is None:
-                    self._load_errors.append(f"{location}: apps: app '{entry.app}' isn't deployed to {self._environment}")
+                    self._app_warnings.append(
+                        f"{location}: apps: app '{entry.app}' isn't deployed to {self._environment}, "
+                        "so the agent can't publish to it there"
+                    )
 
         return apps
 
@@ -925,6 +930,9 @@ class ProjectLoader:
             merged: Dict[str, Any] = {}
             for defaults in defaults_chain:
                 merged = self._merge_agent_dict(merged, defaults)
+            # A workflow's steps replace an agents list inherited from _defaults.yaml.
+            if config_data.get("type", merged.get("type")) == AgentType.WORKFLOW:
+                merged.pop("agents", None)
             config_data = self._merge_agent_dict(merged, config_data)
 
         # Parse retry_options as its configuration model

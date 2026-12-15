@@ -3009,7 +3009,11 @@ def test_defaults_apply_across_multiple_agents_in_same_dir(tmp_path):
     assert loader._load_errors == []
 
 
-def test_sequential_agents_list_concat_dedup(tmp_path):
+@pytest.mark.parametrize(
+    ("agent_type", "list_key", "expected"),
+    [("sequential", "agents", ["first", "shared", "last"]), ("workflow", "steps", ["shared", "last"])],
+)
+def test_inherited_agents_list_extends_sequential_agents_and_not_workflow_steps(tmp_path, agent_type, list_key, expected):
     write_file(
         tmp_path / "agents" / "_defaults.yaml",
         """
@@ -3022,11 +3026,12 @@ def test_sequential_agents_list_concat_dedup(tmp_path):
     )
     write_file(
         tmp_path / "agents" / "pipeline.yaml",
-        """
+        f"""
         version: "1.0"
         name: pipeline
+        type: {agent_type}
         description: "Pipeline appends to defaults."
-        agents:
+        {list_key}:
           - shared
           - last
         """,
@@ -3034,7 +3039,7 @@ def test_sequential_agents_list_concat_dedup(tmp_path):
 
     agent = ProjectLoader(str(tmp_path)).load_agent("pipeline")
 
-    assert agent.config.agents == ["first", "shared", "last"]
+    assert agent.config.agents == expected
 
 
 @pytest.mark.parametrize("validation_only", [False, True])

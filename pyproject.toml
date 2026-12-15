@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "connic-composer-sdk"
-version = "0.1.75"
+version = "0.1.76"
 description = "The connic composer SDK for building agents and enterprise-level tools."
 authors = [
   { name = "connic team", email = "hello@connic.co" },
@@ -29,7 +29,7 @@ dependencies = [
     "questionary>=2.1.0",  # For keyboard-driven CLI selection menus
     "pyyaml>=6.0",
     "jsonschema>=4.0.0",
-    "pydantic>=2.0.0",
+    "pydantic>=2.9.0",
     "watchdog>=3.0.0",  # For hot reloading in dev
     "nats-py>=2.7.0",
     "httpx>=0.25.0",  # For API calls in test mode
