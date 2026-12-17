@@ -58,7 +58,7 @@ from .core import (
 from .decisions import DecisionAnswer, DecisionAnswers, decide
 from .loader import ProjectLoader
 
-__version__ = "0.1.76"
+__version__ = "0.1.77"
 
 __all__ = [
     "AbortTool",
