@@ -160,9 +160,10 @@ import re
 from typing import Any, Dict, List, Literal, Optional, Union
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator, model_validator
 
 from .app_schema import APP_KEY_PATTERN
+from .decisions import Key
 
 # Tool-call expectation: either a bare tool name (= called at least once) or
 # a one-key mapping ``{tool_name: <expression>}`` (mirrors the YAML pattern
@@ -214,6 +215,7 @@ class TestApprovalDecision(BaseModel):
     decision: Literal["approve", "reject", "timeout"]
     reason: Optional[str] = None
     response: Optional[str] = Field(default=None, max_length=16384)
+    answers: dict[Key, StrictBool | StrictInt | str] | None = Field(default=None, min_length=1, max_length=1000)
 
     @field_validator("tool")
     @classmethod
@@ -231,6 +233,14 @@ class TestApprovalDecision(BaseModel):
 
     @model_validator(mode="after")
     def _validate_response(self) -> "TestApprovalDecision":
+        if self.answers is not None:
+            if self.decision != "approve" or self.response is not None:
+                raise ValueError("answers require an approve decision without a text response")
+            for value in self.answers.values():
+                if type(value) is int and not 1 <= value <= 255:
+                    raise ValueError("Score answers use level numbers starting at one")
+                if isinstance(value, str) and not value.strip():
+                    raise ValueError("Classification answers require a nonblank option")
         if self.response is not None:
             if self.decision != "approve":
                 raise ValueError("approval response is only allowed for approve decisions")
@@ -757,7 +767,8 @@ class TestFile(BaseModel):
                 else self.defaults.strict_guardrail_mocks
             ),
             "approval_decisions": [
-                decision.model_dump() for decision in case.approval_decisions
+                decision.model_dump(exclude={"answers"} if decision.answers is None else set())
+                for decision in case.approval_decisions
             ],
             "strict_approval_decisions": (
                 case.strict_approval_decisions

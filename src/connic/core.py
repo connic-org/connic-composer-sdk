@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, List, Literal, Optional, Union
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, JsonValue, StrictBool, ValidationInfo, field_validator, model_validator
 
 from .app_schema import (
     _RESERVED_LOOKUP_NAMES,
@@ -15,9 +15,12 @@ from .app_schema import (
     WILDCARD,
     AgentAccess,
     AppLookup,
+    Rule,
+    _check_rule,
     check_lookups,
     normalize_folders,
 )
+from .decisions import DECISION_MODEL, Confidence, Options, Text, resolve_decision
 from .workflow import workflow_agents
 
 
@@ -758,6 +761,15 @@ class GuardrailResult(BaseModel):
     details: Optional[Dict[str, Any]] = None
 
 
+_GUARDRAIL_OPTIONS = {
+    "entities", "patterns", "provider", "categories", "threshold", "languages", "sensitivity",
+    "similarity_threshold", "allowed_domains", "allowed_topics", "blocked_topics", "context",
+    "off_topic_message", "rejection_message", "fail_run",
+}
+_RULE_ROOTS = {"context", "param", "input", "output"}
+_DECISION_OPTIONS = {"check", "use", "classify", "score", "options", "levels"}
+
+
 class GuardrailRule(BaseModel):
     """
     A single guardrail rule within a guardrails configuration.
@@ -768,24 +780,122 @@ class GuardrailRule(BaseModel):
           mode: block
         - type: pii
           mode: redact
-          config:
-            entities: [email, phone, ssn]
-        - type: custom
-          name: my-check
+          entities: [email, phone, ssn]
+        - check: Does this request need legal review?
+          mode: review
+        - use: triage.spam
           mode: warn
     """
-    type: str = Field(..., description="Guardrail type (e.g., prompt_injection, pii, moderation, topic_restriction, regex, custom)")
-    mode: str = Field(default="block", description="Action on violation: block, warn, or redact (PII only)")
+    model_config = ConfigDict(extra="forbid")
+
+    type: str = Field(default="condition", description="Built-in or custom guardrail, decision or condition")
+    mode: str = Field(default="block", description="Action on violation: block, warn, review or redact (PII only)")
     name: Optional[str] = Field(default=None, description="Name of the custom guardrail file (only for type=custom)")
     config: Dict[str, Any] = Field(default_factory=dict, description="Type-specific configuration options")
+    condition: Rule | None = None
+    check: Text | None = None
+    classify: Text | None = None
+    options: Options | None = None
+    score: Text | None = None
+    levels: list[str] | None = None
+    use: Text | None = None
+    when: Rule | None = None
+    model: Text | None = None
+    min_confidence: Confidence | None = None
+    on_uncertain: Literal["allow", "warn", "block", "review"] | None = None
+    on_rejection: Literal["block", "rewrite", "fail", "continue"] | None = None
+    max_rewrites: int = Field(default=1, ge=1)
+    timeout: int | None = Field(default=None, ge=30, le=604800)
+    message: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_rule(cls, raw):
+        if not isinstance(raw, dict):
+            return raw
+        data = dict(raw)
+        if any(data.get(key) is not None for key in _DECISION_OPTIONS):
+            data.setdefault("type", "decision")
+        if not isinstance(data.get("config", {}), dict):
+            return data
+        config = dict(data.get("config", {}))
+        for key in data.keys() & _GUARDRAIL_OPTIONS:
+            if key in config:
+                raise ValueError(f"Set '{key}' once, outside config")
+            config[key] = data.pop(key)
+        if data.get("type") in BUILTIN_GUARDRAIL_TYPES:
+            if "model" in config:
+                if data.get("model") is not None and data["model"] != config["model"]:
+                    raise ValueError("Guardrail model conflicts with config.model")
+                data["model"] = config["model"]
+            if data.get("model") is not None:
+                config["model"] = data["model"]
+        data["config"] = config
+        return data
 
     @field_validator('mode')
     @classmethod
     def validate_mode(cls, v: str) -> str:
-        allowed = {"block", "warn", "redact"}
+        allowed = {"block", "warn", "redact", "review"}
         if v not in allowed:
             raise ValueError(f"Invalid guardrail mode '{v}'. Must be one of: {', '.join(sorted(allowed))}")
         return v
+
+    @property
+    def requires_review(self) -> bool:
+        return self.mode == "review" or self.on_uncertain == "review"
+
+    def resolve_decision(self, definitions: dict[str, dict]) -> dict:
+        spec = self.model_dump(include=_DECISION_OPTIONS | {"model"}, exclude_none=True)
+        data = resolve_decision(spec, definitions)
+        if data.get("by") == "human":
+            raise ValueError("Use mode: review to ask a human to review a guardrail")
+        if "check" not in data["questions"]["answer"] and self.when is None:
+            raise ValueError("classify and score rules require a 'when' expression")
+        return data
+
+    @model_validator(mode="after")
+    def _validate_rule(self, info: ValidationInfo):
+        if self.type == "custom" and not self.name:
+            raise ValueError("Custom guardrails require a 'name' field pointing to the guardrail file")
+        if self.mode == "redact" and self.type not in ("pii", "pii_leakage"):
+            raise ValueError("Mode 'redact' is only supported for 'pii' and 'pii_leakage' guardrails")
+        if self.type == "decision":
+            if self.use is None:
+                self.resolve_decision({})
+                if self.on_uncertain and self.min_confidence is None:
+                    raise ValueError("on_uncertain requires min_confidence")
+            elif any(getattr(self, key) is not None for key in _DECISION_OPTIONS - {"use"}) or self.use.count(".") != 1:
+                raise ValueError("use requires a single decision-name.question reference")
+            elif info.context is not None and "decisions" in info.context:
+                definition = self.resolve_decision(info.context["decisions"])
+                if self.min_confidence is None:
+                    self.min_confidence = definition.get("min_confidence", {}).get("answer")
+                if self.on_uncertain is None:
+                    self.on_uncertain = definition.get("on_uncertain", {}).get("answer")
+                if self.on_uncertain and self.min_confidence is None:
+                    raise ValueError(f"on_uncertain requires min_confidence for '{self.use}'")
+            if self.when is not None:
+                _check_rule(self.when, "when", _RULE_ROOTS | {"value", "probability", "confidence", "uncertain"}, access_rule=False)
+        elif any(getattr(self, key) is not None for key in _DECISION_OPTIONS | {"when"}):
+            raise ValueError("Use a decision or a guardrail type, not both")
+        elif self.type == "condition":
+            if self.condition is None and self.mode != "review":
+                raise ValueError("A guardrail needs a type, decision or condition")
+            if self.min_confidence is not None or self.on_uncertain or self.model:
+                raise ValueError("A condition-only rule cannot take decision settings")
+        elif self.type not in BUILTIN_GUARDRAIL_TYPES:
+            raise ValueError(f"Unknown guardrail type '{self.type}'. Available types: {', '.join(sorted(BUILTIN_GUARDRAIL_TYPES))}")
+        elif self.model == DECISION_MODEL:
+            if self.type not in {"topic_restriction", "relevance"}:
+                raise ValueError(f"{self.type} does not support a decision model")
+            if self.type == "topic_restriction" and not (self.config.get("allowed_topics") or self.config.get("blocked_topics")):
+                raise ValueError("topic_restriction needs allowed_topics or blocked_topics for a decision model")
+            if self.on_uncertain and self.min_confidence is None:
+                raise ValueError("on_uncertain requires min_confidence")
+        elif self.min_confidence is not None or self.on_uncertain:
+            raise ValueError("Confidence settings require a decision model")
+        return self
 
 
 BUILTIN_GUARDRAIL_TYPES = {
@@ -812,23 +922,48 @@ class GuardrailsConfig(BaseModel):
             - type: system_prompt_leakage
               mode: block
     """
+    model_config = ConfigDict(extra="forbid")
+
     input: List[GuardrailRule] = Field(default_factory=list, description="Guardrails applied to agent input before execution")
     output: List[GuardrailRule] = Field(default_factory=list, description="Guardrails applied to agent output after execution")
+    tools: dict[Text, list[GuardrailRule]] = Field(default_factory=dict)
     run_after_on_block: bool = Field(default=True, description="Whether 'after' middleware runs when an input guardrail blocks the request")
 
-    @model_validator(mode='after')
+    def rules(self):
+        yield from (("input", rule) for rule in self.input)
+        yield from (("output", rule) for rule in self.output)
+        for rules in self.tools.values():
+            yield from (("tools", rule) for rule in rules)
+
+    @model_validator(mode="after")
     def validate_rules(self):
-        for rule in self.input + self.output:
-            if rule.type == "custom" and not rule.name:
-                raise ValueError("Custom guardrails require a 'name' field pointing to the guardrail file")
-            if rule.type not in BUILTIN_GUARDRAIL_TYPES:
-                raise ValueError(
-                    f"Unknown guardrail type '{rule.type}'. "
-                    f"Available types: {', '.join(sorted(BUILTIN_GUARDRAIL_TYPES))}"
-                )
-            if rule.mode == "redact" and rule.type not in ("pii", "pii_leakage"):
-                raise ValueError(f"Mode 'redact' is only supported for 'pii' and 'pii_leakage' guardrails, not '{rule.type}'")
+        modes = {"input": ("block",), "output": ("block", "rewrite"), "tools": ("fail", "continue")}
+        for scope, rule in self.rules():
+            if scope == "tools" and rule.mode == "redact":
+                raise ValueError("Tool guardrails cannot redact tool parameters")
+            if rule.on_rejection is not None and rule.on_rejection not in modes[scope]:
+                raise ValueError(f"guardrails.{scope}.on_rejection must be {' or '.join(modes[scope])}")
+            if rule.on_rejection is not None and not rule.requires_review and not rule.use:
+                raise ValueError("on_rejection requires a review")
+            if rule.max_rewrites != 1 and rule.on_rejection != "rewrite":
+                raise ValueError("max_rewrites requires on_rejection: rewrite")
+            if rule.requires_review and rule.on_rejection is None:
+                rule.on_rejection = modes[scope][0]
+            if rule.condition is not None:
+                if scope == "tools":
+                    try:
+                        ast.parse(rule.condition, mode="eval")
+                    except SyntaxError as exc:
+                        raise ValueError(f"Invalid condition syntax '{rule.condition}': {exc}") from exc
+                else:
+                    _check_rule(rule.condition, "condition", _RULE_ROOTS, access_rule=False)
         return self
+
+
+class ToolSearchConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rerank_model: Text | None = None
 
 
 class CustomGuardrail(BaseModel):
@@ -972,6 +1107,16 @@ class ApprovalConfig(BaseModel):
         if overlap:
             raise ValueError(f"Names cannot appear in both approval.tools and approval.inputs: {', '.join(sorted(overlap))}")
         return self
+
+    def tool_rules(self) -> dict[str, GuardrailRule]:
+        """Expand legacy ref entries with their global review settings. The last entry wins."""
+        rules = {}
+        for entry in self.tools:
+            ref, condition = (entry, None) if isinstance(entry, str) else next(iter(entry.items()))
+            rules[ref] = GuardrailRule(
+                mode="review", condition=condition, timeout=self.timeout, message=self.message, on_rejection=self.on_rejection,
+            )
+        return rules
 
 
 OAUTH_APP_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
@@ -1306,6 +1451,7 @@ class AgentConfig(BaseModel):
     temperature: float = Field(default=1.0, ge=0.0, le=2.0, description="Controls randomness in output")
     tools: List[Any] = Field(default_factory=list, description="List of tools the agent can use. Each is a string (always available) or a mapping {tool_ref: condition_expression}. Tool refs must use the exact module path under tools/, such as module.function or directory.module.function. Tools of a connector are connector:<key>.<tool>, such as connector:support-bot.get_chat, or connector:<key>.* for all of them; the model sees them as <key>__<tool>.")
     discoverable_tools: List[Any] = Field(default_factory=list, description="Tools indexed for on-demand discovery via search_tools. Same syntax as tools, including connector:<key>.<tool>. These are not loaded into the LLM context upfront; the agent finds them by calling search_tools with a natural language query.")
+    tool_search: ToolSearchConfig | None = None
 
     steps: List[JsonValue] = Field(default_factory=list, description="Workflow steps, including conditional agents, choose and stop")
     agents: List[str] = Field(default_factory=list, description="Child agent names in dispatch order. Derived from steps for workflows.")
@@ -1437,8 +1583,7 @@ class AgentConfig(BaseModel):
     # Guardrails configuration
     guardrails: Optional[GuardrailsConfig] = Field(
         default=None,
-        description="Input and output guardrails for safety and compliance. "
-                    "Guardrails run before/after agent execution to enforce content policies."
+        description="Rules for agent input, output and individual tool calls."
     )
 
     # Human-in-the-loop approval configuration
@@ -1578,10 +1723,30 @@ class AgentConfig(BaseModel):
         }
 
     @model_validator(mode='after')
+    def normalize_reviews(self):
+        if self.approval and self.approval.tools:
+            if self.guardrails is None:
+                self.guardrails = GuardrailsConfig()
+            for ref, rule in self.approval.tool_rules().items():
+                rules = self.guardrails.tools.setdefault(ref, [])
+                if rule not in rules:
+                    rules.append(rule)
+            self.guardrails.validate_rules()
+        if self.guardrails:
+            if self.approval is None and any(rule.requires_review for _, rule in self.guardrails.rules()):
+                self.approval = ApprovalConfig()
+            if self.approval and any(ref in self.guardrails.tools for item in self.approval.inputs for ref in item):
+                raise ValueError("Names cannot appear in both guardrails.tools and approval.inputs")
+        return self
+
+    @model_validator(mode='after')
     def validate_type_requirements(self):
         """Validate that required fields are present based on agent type."""
         if self.steps and self.type != AgentType.WORKFLOW:
             raise ValueError("steps requires type: workflow")
+        if self.guardrails and any(rule.on_rejection == "rewrite" for rule in self.guardrails.output):
+            if not self.model or any(model == DECISION_MODEL for model, _ in model_choices(self.model)):
+                raise ValueError("Output rewrites require a generative model")
         if self.approval and self.approval.inputs and self.type != AgentType.LLM:
             raise ValueError("approval.inputs is only supported for LLM agents")
         if self.voice_config is not None and self.type != AgentType.LLM:

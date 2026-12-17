@@ -1396,7 +1396,11 @@ def _workflow_step_label(step: dict) -> str:
         return "choose(" + " | ".join(_workflow_step_label(branch) for branch in step["choose"]) + ")"
     if "stop" in step:
         return f"stop [if: {step['stop']['condition']}]"
-    label = step["agent"]
+    if "decide" in step:
+        spec = step["decide"]
+        label = "decide " + (spec if isinstance(spec, str) else spec.get("by", "inline"))
+    else:
+        label = step["agent"]
     if "id" in step:
         label += f" [id: {step['id']}]"
     if "condition" in step:
@@ -1507,6 +1511,10 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
     for agent in agents:
         config = agent.config
 
+        if config.approval and config.approval.tools:
+            deprecation_warnings.append(
+                f"{config.source_path}: approval.tools is deprecated. Use guardrails.tools or run connic lint --fix."
+            )
         if config.reasoning_budget is not None:
             location = config.source_path or config.name
             deprecation_warnings.append(

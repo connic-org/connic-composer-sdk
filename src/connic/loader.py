@@ -7,6 +7,7 @@ import json
 import re
 import sys
 import types
+import warnings
 from pathlib import Path, PurePosixPath
 from threading import RLock
 from typing import Any, Dict, List, Literal, Optional, Set, Union, get_args, get_origin, get_type_hints
@@ -22,14 +23,11 @@ from .core import (
     Agent,
     AgentConfig,
     AgentType,
-    ApprovalConfig,
     CollectionPermissions,
     CustomGuardrail,
     DatabaseAccessConfig,
     FilesAccessConfig,
     FolderPermissions,
-    GuardrailRule,
-    GuardrailsConfig,
     McpServerConfig,
     Middleware,
     NamespacePermissions,
@@ -38,9 +36,11 @@ from .core import (
     Tool,
     ToolHook,
 )
+from .decisions import DecisionDefinition, Key
 from .manifest import DeploymentManifest, compile_manifest
 from .project_paths import AUDIO_EXTENSIONS, PROJECT_DIRECTORIES, contained_source, excluded_project_path
 from .terminal import escape_terminal_text
+from .workflow import resolve_decision_step
 
 MAX_CONNECTOR_WARNINGS = 100
 
@@ -248,6 +248,7 @@ class ProjectLoader:
         self.middleware_dir = self.project_root / "middleware"
         self.schemas_dir = self.project_root / "schemas"
         self.guardrails_dir = self.project_root / "guardrails"
+        self.decisions_dir = self.project_root / "decisions"
         self.hooks_dir = self.project_root / "hooks"
         self.connectors_dir = self.project_root / "connectors"
         self.apps_dir = self.project_root / "apps"
@@ -327,6 +328,27 @@ class ProjectLoader:
 
         return sorted(agent_files, key=lambda path: path.relative_to(self.agents_dir).as_posix())
 
+    def load_decisions(self) -> dict[str, dict]:
+        """Validate all reusable decisions, including definitions called only by project code."""
+        definitions = {}
+        if self.decisions_dir.is_symlink():
+            self._load_errors.append(f"Symbolic links are not allowed: {self.decisions_dir}")
+            return definitions
+        key = TypeAdapter(Key)
+        for path in sorted(self.decisions_dir.rglob("*")):
+            relative = path.relative_to(self.decisions_dir)
+            if excluded_project_path(relative) or not path.is_file() or path.suffix not in {".yaml", ".yml"}:
+                continue
+            try:
+                if path.suffix != ".yaml" or len(relative.parts) != 1:
+                    raise ValueError("Decision files must use decisions/<name>.yaml")
+                name = key.validate_python(path.stem)
+                data = yaml.safe_load(contained_source(path, self.decisions_dir).read_text())
+                definitions[name] = DecisionDefinition.model_validate(data).model_dump(exclude_none=True)
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                self._load_errors.append(f"Failed to load decision: decisions/{relative}: {exc}")
+        return definitions
+
     def load_agents(self) -> List[Agent]:
         """
         Scans the agents directory and loads all defined agents.
@@ -344,10 +366,11 @@ class ProjectLoader:
         errors = []
         
         loaded_names: Dict[str, Path] = {}
+        decisions = self.load_decisions()
 
         for agent_file in self._discover_agent_files():
             try:
-                agent = self._load_single_agent(agent_file)
+                agent = self._load_single_agent(agent_file, decisions)
                 existing_file = loaded_names.get(agent.config.name)
                 if existing_file:
                     existing_rel = existing_file.relative_to(self.project_root).as_posix()
@@ -855,7 +878,7 @@ class ProjectLoader:
             return self._merge_tool_list(base, overlay)
         if path == "mcp_servers":
             return self._merge_keyed_list(base, overlay, key="name")
-        if path in ("guardrails.input", "guardrails.output"):
+        if path in ("guardrails.input", "guardrails.output") or path.startswith("guardrails.tools."):
             return self._merge_keyed_list(base, overlay, key="name")
         if path == "agents":
             # Sequential agents list of strings: dedup by string, preserving order.
@@ -903,7 +926,7 @@ class ProjectLoader:
         merged.extend(overlay)
         return merged
 
-    def _load_single_agent(self, agent_file: Path) -> Agent:
+    def _load_single_agent(self, agent_file: Path, decisions: dict[str, dict]) -> Agent:
         """Load a single agent from a YAML file."""
         with open(agent_file, "r") as f:
             config_data = yaml.safe_load(f)
@@ -992,37 +1015,21 @@ class ProjectLoader:
                 }
             config_data["files"] = FilesAccessConfig(**files_raw)
 
-        # Handle guardrails config
-        if "guardrails" in config_data and config_data["guardrails"]:
-            gr_raw = config_data["guardrails"]
-            parsed = {}
-            for direction in ("input", "output"):
-                if direction in gr_raw and gr_raw[direction]:
-                    parsed[direction] = [
-                        GuardrailRule(**rule) if isinstance(rule, dict) else rule
-                        for rule in gr_raw[direction]
-                    ]
-            if "run_after_on_block" in gr_raw:
-                parsed["run_after_on_block"] = gr_raw["run_after_on_block"]
-            config_data["guardrails"] = GuardrailsConfig(**parsed)
-
-        # Handle approval config
-        if "approval" in config_data and config_data["approval"]:
-            approval = ApprovalConfig(**config_data["approval"])
-            # Validate conditions on approval tools (same pattern as conditional tool parsing)
-            for entry in approval.tools:
-                if isinstance(entry, dict):
-                    tool_ref, condition = next(iter(entry.items()))
-                    self._validate_condition(condition, tool_ref)
-            config_data["approval"] = approval
-
         # Convert type string to enum if present
         if "type" in config_data and isinstance(config_data["type"], str):
             config_data["type"] = AgentType(config_data["type"])
         
         # Parse config
-        config = AgentConfig(**config_data)
+        config = AgentConfig.model_validate(config_data, context={"decisions": decisions})
         config.source_path = agent_file.relative_to(self.project_root).as_posix()
+        if config.approval and config.approval.tools:
+            warnings.warn(
+                f"{config.source_path}: approval.tools is deprecated. Use guardrails.tools or run connic lint --fix.",
+                DeprecationWarning, stacklevel=2,
+            )
+        for step in config.steps:
+            if isinstance(step, dict) and isinstance(step.get("decide"), str):
+                resolve_decision_step(step, decisions)
         
         # Load output schema if specified (LLM agents only)
         if config.output_schema is not None:

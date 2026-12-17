@@ -23,7 +23,7 @@ from ruamel.yaml.util import load_yaml_guess_indent
 
 from .connector_fields import LEVEL_SECTIONS, split_config
 from .connector_schema import CALL_TYPES, DEV, AgentLink, ConnectorFile
-from .core import AgentConfig
+from .core import _GUARDRAIL_OPTIONS, AgentConfig, ApprovalConfig
 from .loader import ProjectLoader
 from .project_paths import contained_source, project_destination
 
@@ -440,6 +440,85 @@ def _same_line_notes(converted: List[ConnectorFile], connectors: Dict[str, Conne
     return notes
 
 
+def _guardrail_entries(guardrails: dict):
+    for direction in ("input", "output"):
+        yield from guardrails.get(direction, [])
+    for rules in guardrails.get("tools", {}).values():
+        yield from rules
+
+
+def _convert_guardrails(files: _Files, loader: ProjectLoader, path: Path, raw: dict, agents: dict, report: FixReport) -> None:
+    """Keep declarations in place. A shared review can only move when all descendants agree."""
+    relative = path.relative_to(files.root).as_posix()
+    defaults = path.stem == "_defaults"
+    configs = [
+        config for config in agents.values()
+        if config.source_path == relative or (defaults and (files.root / config.source_path).is_relative_to(path.parent))
+    ]
+    if not configs:
+        return
+    approval = raw.get("approval") or {}
+    move = bool(approval.get("tools"))
+    if move:
+        original = ApprovalConfig.model_validate(approval).tool_rules()
+        inherited = loader._load_defaults_chain(path)
+        if defaults:
+            inherited = inherited[:-1]
+        parent_refs = {
+            loader._tool_entry_ref(entry)
+            for layer in inherited
+            for entry in (layer.get("approval") or {}).get("tools", [])
+        }
+        rules = configs[0].approval.tool_rules() if configs[0].approval else {}
+        overridden = bool(original.keys() & parent_refs)
+        if defaults:
+            for config in configs:
+                effective = config.approval.tool_rules() if config.approval else {}
+                if any(effective.get(ref) != rule for ref, rule in original.items()):
+                    overridden = True
+                    break
+        if overridden or (defaults and loader._load_errors):
+            report.notes.append(f"{relative}: approval.tools has overrides in other files. Move these together to guardrails.tools.")
+            move = False
+
+    def can_flatten(rule):
+        config = rule.get("config") if isinstance(rule, dict) else None
+        return (
+            isinstance(config, dict) and config.keys() <= _GUARDRAIL_OPTIONS | {"model"}
+            and not config.keys() & rule.keys()
+        )
+
+    if not move and not any(can_flatten(rule) for rule in _guardrail_entries(raw.get("guardrails") or {})):
+        return
+    doc = files.load(path, loader.agents_dir)
+    comments = _Comments(doc)
+    if doc.get("guardrails") is None:
+        doc["guardrails"] = CommentedMap()
+    guardrails = doc["guardrails"]
+    for rule in _guardrail_entries(guardrails):
+        if can_flatten(rule):
+            options = rule["config"]
+            values = _take(options, set(options))
+            comments.drop(rule, "config")
+            for key, value in values.items():
+                rule[key] = value
+                if key in values.ca.items:
+                    rule.ca.items[key] = values.ca.items[key]
+    if move:
+        tools = guardrails.setdefault("tools", CommentedMap())
+        for ref in original:
+            rule = rules[ref]
+            entry = rule.model_dump(include={"mode", "condition", "timeout", "message", "on_rejection"}, exclude_none=True)
+            tools.setdefault(ref, CommentedSeq()).append(CommentedMap(entry))
+        if not defaults and not inherited and not configs[0].approval.inputs and set(approval) <= {"tools", "timeout", "message", "on_rejection"}:
+            comments.drop(doc, "approval")
+        else:
+            comments.drop(doc["approval"], "tools")
+            if not doc["approval"]:
+                comments.drop(doc, "approval")
+    comments.attach()
+
+
 def fix_deprecations(project_root: str = ".") -> FixReport:
     """Rewrite deprecated settings that have an exact replacement; notes say what's left to do by hand."""
     loader = ProjectLoader(project_root, validation_only=True)
@@ -480,7 +559,11 @@ def fix_deprecations(project_root: str = ".") -> FixReport:
             raw = yaml.safe_load(contained_source(path, loader.agents_dir).read_text())
         except (OSError, ValueError, yaml.YAMLError):
             continue
-        servers = raw.get("mcp_servers") if isinstance(raw, dict) else None
+        if not isinstance(raw, dict):
+            continue
+        if "guardrails" in raw or "approval" in raw:
+            _convert_guardrails(files, loader, path, raw, agents, report)
+        servers = raw.get("mcp_servers")
         if not isinstance(servers, list) or not any(isinstance(item, dict) and "oauth" in item for item in servers):
             continue
         doc = files.load(path, loader.agents_dir)

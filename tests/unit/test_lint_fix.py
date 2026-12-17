@@ -8,6 +8,7 @@ from connic import cli
 from connic.connector_fields import TOOL_OPERATIONS
 from connic.connector_schema import ConnectorFile
 from connic.lint_fix import SEND_TOOLS, fix_deprecations
+from connic.loader import ProjectLoader
 
 
 def write_file(path, content):
@@ -162,6 +163,27 @@ def test_lint_fix_replaces_deprecated_agent_settings(tmp_path, monkeypatch):
           collections:
             orders:
               prevent_delete: true
+        approval:
+          tools:
+            - billing.refund: param.amount > 100 and not context.manager
+            - connector:mail.send_email
+          timeout: 600
+          message: Check the refund
+          on_rejection: continue
+          inputs:
+            - get_code:
+                prompt: Request the approval code.
+                label: Code
+        guardrails:
+          input:
+            - type: pii
+              mode: redact
+              config:
+                entities: [phone]
+          tools:
+            billing.refund:
+              - check: Is this a duplicate request?
+                mode: warn
         mcp_servers:
           - name: bi
             url: https://bi.example.com/mcp
@@ -171,6 +193,8 @@ def test_lint_fix_replaces_deprecated_agent_settings(tmp_path, monkeypatch):
         """,
     )
 
+    with pytest.warns(DeprecationWarning, match="approval.tools"):
+        before = ProjectLoader(str(tmp_path)).load_agent("order-processor").config
     result = CliRunner().invoke(cli.main, ["lint", "--fix"])
 
     assert result.exit_code == 0, result.output
@@ -180,6 +204,21 @@ def test_lint_fix_replaces_deprecated_agent_settings(tmp_path, monkeypatch):
     assert agent["mcp_servers"][0]["credential"] == {"name": "sisense", "user": "context.user_id"}
     assert agent["access"]["database"]["orders"] == {"read": True, "insert": True, "update": True}
     assert "database" not in agent and "oauth" not in agent["mcp_servers"][0]
+    assert "tools" not in agent["approval"]
+    assert agent["guardrails"]["input"][0] == {"type": "pii", "mode": "redact", "entities": ["phone"]}
+    after = ProjectLoader(str(tmp_path)).load_agent("order-processor").config
+    assert after.guardrails == before.guardrails
+    assert after.approval.inputs == before.approval.inputs
+    assert fix_deprecations(str(tmp_path)).changed == []
+
+
+def test_lint_fix_leaves_overridden_approval_conditions_in_place(tmp_path):
+    write_file(tmp_path / "agents" / "_defaults.yaml", "approval:\n  tools:\n    - billing.refund")
+    write_agent(tmp_path, "order-processor", "approval:\n  tools:\n    - billing.refund: param.amount > 100")
+    report = fix_deprecations(str(tmp_path))
+    assert report.changed == [] and report.notes
+    rules = ProjectLoader(str(tmp_path)).load_agent("order-processor").config.guardrails.tools["billing.refund"]
+    assert [rule.condition for rule in rules] == ["param.amount > 100"]
 
 
 def test_lint_fix_refuses_an_external_agents_directory(tmp_path, monkeypatch):

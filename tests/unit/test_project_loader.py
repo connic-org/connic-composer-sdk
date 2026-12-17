@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from connic import tools as connic_tools
 from connic.core import ApprovalInput
 from connic.loader import PREDEFINED_TOOL_NAMES, ProjectLoader
+from connic.workflow import resolve_decision_step
 
 DOCUMENTED_PREDEFINED_TOOLS = [
     "trigger_agent",
@@ -252,6 +253,9 @@ def test_loads_realistic_support_agent_config(tmp_path):
         {"support.issue_refund": approval_condition},
         "db_delete",
     ]
+    refund, = agent.config.guardrails.tools["support.issue_refund"]
+    assert (refund.mode, refund.condition, refund.timeout, refund.on_rejection) == ("review", approval_condition, 600, "continue")
+    assert agent.config.guardrails.tools["db_delete"][0].condition is None
 
     assert agent.config.database.prevent_delete is True
     assert agent.config.database.collections["tickets"].prevent_write is True
@@ -1238,6 +1242,20 @@ def test_connector_tool_reference_errors_are_reported(tmp_path, tool_ref, expect
 
 def test_guardrail_config_loads_documented_support_baseline(tmp_path):
     write_file(
+        tmp_path / "decisions" / "support-triage.yaml",
+        """
+        model: connic/decision-1
+        questions:
+          topic:
+            classify: Which team owns this?
+            options: {billing: Payment questions, product: Product questions}
+          sensitive:
+            check: Is there personal information?
+        min_confidence: {sensitive: 0.75}
+        on_uncertain: {sensitive: review}
+        """,
+    )
+    write_file(
         tmp_path / "agents" / "support-agent.yaml",
         """
         version: "1.0"
@@ -1246,6 +1264,7 @@ def test_guardrail_config_loads_documented_support_baseline(tmp_path):
         model: openai/gpt-5.2
         description: "Protects customer support conversations."
         system_prompt: "Answer account questions without exposing private data."
+        tool_search: {rerank_model: connic/decision-1}
         guardrails:
           input:
             - type: prompt_injection
@@ -1266,10 +1285,38 @@ def test_guardrail_config_loads_documented_support_baseline(tmp_path):
                 entities: [ssn, credit_card, api_key]
             - type: system_prompt_leakage
               mode: warn
+            - use: support-triage.sensitive
+              mode: block
+              on_rejection: rewrite
+          tools:
+            connector:mail.send_email:
+              - use: support-triage.topic
+                condition: param.recipient != context.owner
+                when: value == 'billing'
+                mode: review
         """,
     )
 
-    agent = ProjectLoader(str(tmp_path)).load_agent("support-agent")
+    write_file(
+        tmp_path / "agents" / "route.yaml",
+        """
+        version: "1.0"
+        name: route
+        type: workflow
+        description: Route support requests.
+        steps:
+          - decide: support-triage
+            id: triage
+            min_confidence: {topic: 0.9}
+            on_uncertain: {topic: review}
+          - agent: support-agent
+            input: {request: original_input, topic: steps.triage.output.topic.value}
+        """,
+    )
+    loader = ProjectLoader(str(tmp_path))
+    agents = {agent.config.name: agent for agent in loader.load_agents()}
+    assert loader._load_errors == []
+    agent = agents["support-agent"]
 
     assert [(rule.type, rule.mode) for rule in agent.config.guardrails.input] == [
         ("prompt_injection", "block"),
@@ -1282,7 +1329,22 @@ def test_guardrail_config_loads_documented_support_baseline(tmp_path):
         ("moderation", "block"),
         ("pii_leakage", "redact"),
         ("system_prompt_leakage", "warn"),
+        ("decision", "block"),
     ]
+    assert agent.config.tool_search.rerank_model == "connic/decision-1"
+    sensitive = agent.config.guardrails.output[-1]
+    assert (sensitive.min_confidence, sensitive.on_uncertain, sensitive.on_rejection) == (0.75, "review", "rewrite")
+    assert agent.config.approval is not None
+    definitions = loader.load_decisions()
+    rule, = agent.config.guardrails.tools["connector:mail.send_email"]
+    assert rule.on_rejection == "fail"
+    assert rule.resolve_decision(definitions) == {
+        "model": "connic/decision-1", "questions": {"answer": definitions["support-triage"]["questions"]["topic"]},
+    }
+    spec = resolve_decision_step(agents["route"].config.steps[0], definitions)
+    assert spec["min_confidence"] == {"topic": 0.9, "sensitive": 0.75}
+    assert spec["on_uncertain"] == {"topic": "review", "sensitive": "review"}
+    assert definitions["support-triage"]["min_confidence"] == {"sensitive": 0.75}
 
 
 def test_custom_guardrail_with_documented_hyphenated_name_is_loaded_and_cached(tmp_path):
@@ -1471,6 +1533,16 @@ def test_invalid_guardrail_configuration_is_reported_with_agent_context(tmp_path
             """,
             "Unknown guardrail type 'account_takeover'",
         ),
+        ("  input: [{use: missing.spam}]", "Unknown decision 'missing'"),
+        ("  input: [{type: pii, check: Is it private}]", "Use a decision or a guardrail type"),
+        ("  output: [{score: Safety, levels: [low, high]}]", "require a 'when' expression"),
+        ("  tools: {billing.refund: [{mode: review, on_rejection: rewrite}]}", "guardrails.tools.on_rejection"),
+        ("  output: [{check: Safety, when: result.valid}]", "unknown name 'result'"),
+        ("  tools: {billing.refund: [{type: pii, mode: redact}]}", "cannot redact tool parameters"),
+        ("  input: [{type: regex, model: connic/decision-1}]", "does not support a decision model"),
+        ("  input: [{type: relevance, min_confidence: 0.9}]", "Confidence settings require a decision model"),
+        ("  input: [{type: topic_restriction, model: connic/decision-1}]", "needs allowed_topics or blocked_topics"),
+        ("  output: [{type: pii, mode: block, on_rejection: rewrite}]", "on_rejection requires a review"),
     ],
 )
 def test_invalid_custom_guardrail_rules_are_reported_with_agent_context(
@@ -2908,7 +2980,9 @@ def test_guardrail_defaults_preserve_unnamed_rules_and_override_named_rules(tmp_
         """
         version: "1.0"
         type: llm
-        model: openai/gpt-5.2
+        model:
+          - openai/gpt-5.2: context.premium
+          - openai/gpt-4o
         system_prompt: "Default support prompt."
         guardrails:
           input:
@@ -2917,6 +2991,10 @@ def test_guardrail_defaults_preserve_unnamed_rules_and_override_named_rules(tmp_
             - type: custom
               name: validate-ticket-id
               mode: block
+          tools:
+            billing.refund:
+              - condition: param.amount > 500
+                mode: review
         """,
     )
     write_file(
@@ -2932,6 +3010,11 @@ def test_guardrail_defaults_preserve_unnamed_rules_and_override_named_rules(tmp_
               mode: warn
             - type: pii
               mode: redact
+              entities: [phone]
+          tools:
+            billing.refund:
+              - check: Is the refund outside the return period?
+                mode: warn
         """,
     )
 
@@ -2942,6 +3025,9 @@ def test_guardrail_defaults_preserve_unnamed_rules_and_override_named_rules(tmp_
         ("custom", "validate-ticket-id", "warn"),
         ("pii", None, "redact"),
     ]
+    assert agent.config.guardrails.input[-1].config == {"entities": ["phone"]}
+    assert agent.config.model == [{"openai/gpt-5.2": "context.premium"}, "openai/gpt-4o"]
+    assert [rule.mode for rule in agent.config.guardrails.tools["billing.refund"]] == ["review", "warn"]
 
 
 def test_defaults_with_agent_identity_fields_is_load_error(tmp_path):

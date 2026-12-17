@@ -4,11 +4,18 @@ import ast
 import re
 from collections import Counter
 
+from pydantic import TypeAdapter
+
 from .app_schema import _check_rule, _rule_text
+from .decisions import DecisionDefinition, Key, Thresholds, UncertainActions, resolve_decision
 
 _ROOTS = {"context", "input", "original_input", "steps"}
 _REFERENCE = re.compile(r"^(?:context|input|original_input|steps)(?:\.|\[|$)")
 _AGENT_FIELDS = {"agent", "condition", "input", "id"}
+_DECISION_FIELDS = {"decide", "id", "condition", "input", "min_confidence", "on_uncertain"}
+_key = TypeAdapter(Key)
+_thresholds = TypeAdapter(Thresholds)
+_actions = TypeAdapter(UncertainActions)
 
 
 def is_reference(value: object) -> bool:
@@ -24,7 +31,7 @@ def _normalize_condition(entry: dict) -> dict:
 def _agent_step(entry, path: str) -> dict:
     if isinstance(entry, str):
         entry = {"agent": entry}
-    elif isinstance(entry, dict) and len(entry) == 1 and entry.keys().isdisjoint(_AGENT_FIELDS | {"choose", "stop"}):
+    elif isinstance(entry, dict) and len(entry) == 1 and entry.keys().isdisjoint(_AGENT_FIELDS | {"choose", "stop", "decide"}):
         agent, condition = next(iter(entry.items()))
         entry = {"agent": agent, "condition": condition}
     if not isinstance(entry, dict) or entry.keys() - _AGENT_FIELDS:
@@ -33,6 +40,35 @@ def _agent_step(entry, path: str) -> dict:
         raise ValueError(f"{path}: agent must be a non-empty name")
     if "id" in entry and (not isinstance(entry["id"], str) or not entry["id"].strip()):
         raise ValueError(f"{path}: id must be a non-empty string")
+    return _normalize_condition(entry)
+
+
+def resolve_decision_step(entry: dict, definitions: dict[str, dict]) -> dict:
+    """Apply workflow overrides by question, preserving defaults for the remaining questions."""
+    data = resolve_decision(entry["decide"], definitions)
+    for field in ("min_confidence", "on_uncertain"):
+        if field in entry:
+            data[field] = {**data.get(field, {}), **entry[field]}
+    return DecisionDefinition.model_validate(data).model_dump(exclude_none=True)
+
+
+def _decision_step(entry: dict, path: str) -> dict:
+    if entry.keys() - _DECISION_FIELDS:
+        raise ValueError(f"{path}: unexpected decision fields: {sorted(entry.keys() - _DECISION_FIELDS)}")
+    if not isinstance(entry.get("id"), str) or not entry["id"].strip():
+        raise ValueError(f"{path}: decide requires a non-empty id")
+    spec = entry["decide"]
+    try:
+        if "min_confidence" in entry:
+            _thresholds.validate_python(entry["min_confidence"])
+        if "on_uncertain" in entry:
+            _actions.validate_python(entry["on_uncertain"])
+        if isinstance(spec, str):
+            _key.validate_python(spec)
+        else:
+            resolve_decision_step(entry, {})
+    except ValueError as exc:
+        raise ValueError(f"{path}.decide: {exc}") from exc
     return _normalize_condition(entry)
 
 
@@ -49,12 +85,16 @@ def normalize_steps(steps: list) -> list[dict]:
             if "condition" in branches[-1] or any("condition" not in branch for branch in branches[:-1]):
                 raise ValueError(f"{path}: choose requires exactly one unconditional fallback as its last entry")
             normalized.append({"choose": branches})
+        elif isinstance(entry, dict) and "decide" in entry:
+            normalized.append(_decision_step(entry, path))
         elif isinstance(entry, dict) and "stop" in entry:
             stop = entry["stop"]
             if isinstance(stop, (str, bool)):
                 stop = {"condition": stop}
-            if len(entry) != 1 or not isinstance(stop, dict) or "condition" not in stop or stop.keys() - {"condition", "output"}:
-                raise ValueError(f"{path}: stop requires a condition and accepts an optional output")
+            if len(entry) != 1 or not isinstance(stop, dict) or "condition" not in stop or stop.keys() - {"condition", "output", "status"}:
+                raise ValueError(f"{path}: stop requires a condition and accepts an optional output and status")
+            if "status" in stop and stop["status"] not in ("completed", "skipped"):
+                raise ValueError(f"{path}: stop.status must be completed or skipped")
             normalized.append({"stop": _normalize_condition(stop)})
         else:
             normalized.append(_agent_step(entry, path))
@@ -115,9 +155,9 @@ def _check_mapping(value, path: str, ids: Counter[str], previous: set[str]) -> N
 def workflow_agents(steps: list) -> list[str]:
     """Validate all paths and return child names in dispatch index order, including each alternative."""
     normalized = normalize_steps(steps)
-    agents = [entry for step in normalized if "stop" not in step for entry in step.get("choose", [step])]
-    ids = Counter(entry.get("id", entry["agent"]) for entry in agents)
-    for entry in agents:
+    results = [entry for step in normalized if "stop" not in step for entry in step.get("choose", [step])]
+    ids = Counter(entry.get("id") or entry["agent"] for entry in results)
+    for entry in results:
         if "id" in entry and ids[entry["id"]] > 1:
             raise ValueError(f"Duplicate workflow step id '{entry['id']}'")
 
@@ -136,5 +176,5 @@ def workflow_agents(steps: list) -> list[str]:
             for key in ("input", "output"):
                 if key in entry:
                     _check_mapping(entry[key], f"{path}.{key}", ids, previous)
-        previous.update(entry.get("id", entry["agent"]) for entry in entries if "agent" in entry)
-    return [entry["agent"] for entry in agents]
+        previous.update(entry.get("id") or entry["agent"] for entry in entries if "stop" not in entry)
+    return [entry["agent"] for entry in results if "agent" in entry]

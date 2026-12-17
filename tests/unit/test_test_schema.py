@@ -217,6 +217,9 @@ def test_test_case_parses_and_resolves_approval_decisions():
                     reason: Keep the test isolated
                   - tool: billing.capture
                     decision: timeout
+                  - tool: __decision__
+                    decision: approve
+                    answers: {spam: false, topic: support, urgency: 2}
             """
         )
     )
@@ -242,6 +245,14 @@ def test_test_case_parses_and_resolves_approval_decisions():
             "decision": "timeout",
             "reason": None,
             "response": None,
+        },
+        {
+            "tool": "__decision__",
+            "params": None,
+            "decision": "approve",
+            "reason": None,
+            "response": None,
+            "answers": {"spam": False, "topic": "support", "urgency": 2},
         },
     ]
 
@@ -298,6 +309,9 @@ def test_strict_approval_decisions_inherits_from_defaults():
         {"tool": "   ", "decision": "approve"},
         {"tool": "billing.refund", "decision": "approved"},
         {"tool": "billing.refund", "decision": "approve", "params": "   "},
+        {"tool": "__decision__", "decision": "reject", "answers": {"spam": False}},
+        {"tool": "__decision__", "decision": "approve", "answers": {"urgency": 0}},
+        {"tool": "__decision__", "decision": "approve", "answers": {"topic": " "}},
     ],
 )
 def test_approval_decisions_reject_invalid_entries(decision):

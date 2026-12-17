@@ -84,6 +84,8 @@ def test_validate_project_files_accepts_real_project_tree_and_skips_generated_fi
     (tmp_path / "tools" / ".secret.py").write_text("TOKEN = 'hidden'\n")
     (tmp_path / "schemas").mkdir()
     (tmp_path / "schemas" / "reply.json").write_text('{"type":"object"}\n')
+    (tmp_path / "decisions").mkdir()
+    (tmp_path / "decisions" / "triage.yaml").write_text("questions: {spam: {check: Is this spam}}\n")
     (tmp_path / "assets").mkdir()
     (tmp_path / "assets" / "hold.mp3").write_bytes(b"ID3audio")
     (tmp_path / "requirements.txt").write_text("httpx>=0.25.0\n")
@@ -96,6 +98,7 @@ def test_validate_project_files_accepts_real_project_tree_and_skips_generated_fi
         "agents/support/agent.yaml",
         "tools/support.py",
         "schemas/reply.json",
+        "decisions/triage.yaml",
         "assets/hold.mp3",
         "requirements.txt",
     }
@@ -1641,7 +1644,8 @@ def test_lint_command_lists_connector_tool_refs_it_cannot_check(tmp_path, monkey
 @pytest.mark.parametrize("definition", [
     pytest.param("type: sequential\nagents:\n  - intake-agent\n  - missing-agent\n", id="sequential"),
     pytest.param(
-        "type: workflow\nsteps:\n  - stop: input.done\n  - choose:\n      - missing-agent: input.vip\n      - intake-agent\n",
+        "type: workflow\nsteps:\n  - decide: {check: Is this done}\n    id: done\n  - stop: steps.done.output.value\n"
+        "  - choose:\n      - missing-agent: input.vip\n      - intake-agent\n",
         id="conditional-branch",
     ),
 ])
@@ -1724,6 +1728,7 @@ def test_plan_compares_local_deployments_without_running_tools_or_exposing_confi
         )
         (root / "agents" / "_defaults.yaml").write_text(
             "tools: [crm.lookup]\n"
+            "guardrails:\n  tools:\n    crm.lookup:\n      - check: private-question\n        mode: review\n"
             "mcp_servers:\n  - name: external\n    url: https://example.com/hidden-url\n"
             "    headers: {Authorization: 'Bearer private-header'}\n"
         )
@@ -1753,6 +1758,8 @@ def test_plan_compares_local_deployments_without_running_tools_or_exposing_confi
     assert "agents/old__pycache__jobs/support.yaml" in plan["files"]
     assert "agents/__pycache__/draft.yaml" not in plan["files"]
     assert plan["agents"]["support"]["access"]["rules"]["database"]["orders"] == {"read": True, "update": "conditional"}
+    assert plan["agents"]["support"]["approval_tools"] == ["crm.lookup"]
+    assert plan["agents"]["support"]["guardrails"]["tools"]["crm.lookup"] == [{"type": "decision", "mode": "review"}]
     assert plan["connectors"]["orders"]["routes"][0]["triggers"] == ["support"]
     assert plan["apps"]["portal"]["routes"][0]["auth"] == "public"
     assert plan["digest"] != plan["previous_digest"]

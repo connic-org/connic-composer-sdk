@@ -597,6 +597,7 @@ def test_check_config_and_check_entry_list_ignored_fields_instead_of_failing():
         ("jira", "trigger", {}, None, "jql is required"),
         ("s3", "trigger", {"event_types": "deleted"}, None, "event_types must be one of created, all"),
         ("connic", "trigger", {}, None, {"events": "run_finished", "statuses": "failed"}),
+        ("connic", "trigger", {"statuses": ["skipped"]}, None, {"events": "run_finished", "statuses": ["skipped"]}),
         ("connic", "trigger", {"events": "run_finished, judge_score_low", "watched_agents": ["order-processor"]}, None,
          {"events": "run_finished, judge_score_low", "watched_agents": ["order-processor"], "statuses": "failed"}),
         # Statuses and watched agents pick finished runs; left empty, they count as unset.
@@ -612,7 +613,8 @@ def test_check_config_and_check_entry_list_ignored_fields_instead_of_failing():
     ],
     ids=[
         "defaults", "number", "condition-met", "condition-unmet", "required", "option",
-        "connic-defaults", "connic-run-finished", "connic-without-run-finished", "connic-statuses-without-run-finished",
+        "connic-defaults", "connic-skipped-run", "connic-run-finished", "connic-without-run-finished",
+        "connic-statuses-without-run-finished",
         "connic-unknown-event", "connic-unknown-status", "connic-no-events", "connic-events-mapping",
     ],
 )
@@ -764,7 +766,7 @@ def test_loader_checks_agents_names_and_file_layout(tmp_path):
         ("assets/hold.mp3", None),
         ("assets/missing.wav", "'assets/missing.wav' doesn't exist in the project"),
         ("hold.mp3", "must be in one of the project folders: agents, tools, middleware, schemas, guardrails, hooks, "
-                     "tests, connectors, assets"),
+                     "tests, connectors, assets, decisions"),
         ("assets/hold.ogg", "must be an MP3 or WAV file"),
     ],
     ids=["project-file", "missing", "outside-project-folders", "not-audio"],

@@ -9,7 +9,7 @@ CONFIG_FIELDS = {
     },
     'connic': {
         'events': {'type': 'textarea', 'required': True, 'default': 'run_finished', 'options': ['run_finished', 'build_failed', 'deployment_succeeded', 'agent_runs_failing', 'judge_score_low', 'budget_alert_triggered', 'budget_limit_triggered', 'cost_anomaly_detected', 'managed_model_sunset', 'managed_model_redirected'], 'level': 'trigger'},
-        'statuses': {'type': 'textarea', 'default': 'failed', 'options': ['completed', 'failed', 'cancelled'], 'show_when': {'events': ['run_finished']}, 'level': 'trigger'},
+        'statuses': {'type': 'textarea', 'default': 'failed', 'options': ['completed', 'failed', 'cancelled', 'skipped'], 'show_when': {'events': ['run_finished']}, 'level': 'trigger'},
         'watched_agents': {'type': 'textarea', 'show_when': {'events': ['run_finished']}, 'level': 'trigger'},
     },
     'cron': {

@@ -115,6 +115,11 @@ def test_agent_config_allows_single_char_name():
 def test_agent_config_llm_requires_model():
     with pytest.raises(ValueError, match="LLM agents require 'model'"):
         AgentConfig(**_llm_agent(model=None))
+    with pytest.raises(ValueError, match="require a generative model"):
+        AgentConfig(**_llm_agent(
+            type="workflow", model=None, steps=["billing"],
+            guardrails={"output": [{"mode": "review", "on_rejection": "rewrite"}]},
+        ))
 
 
 def test_agent_config_model_list_keeps_order_and_default():
@@ -160,6 +165,10 @@ def test_agent_config_sequential_requires_agents():
 def test_agent_config_workflow_keeps_definitions_and_child_dispatch_order():
     steps = [
         "lookup-customer",
+        {"decide": "support-triage", "id": "triage", "input": "original_input", "min_confidence": {"spam": 0.9}},
+        {"decide": {"check": "Is this urgent?"}, "id": "urgent", "condition": "not steps.triage.output.spam.value"},
+        {"decide": {"by": "human", "questions": {"close": {"check": "Close now?"}}}, "id": "reviewer"},
+        {"stop": {"condition": "steps.reviewer.output.close.value and not steps.urgent.output.value", "status": "skipped"}},
         {"stop": False},
         {"choose": [
             {"agent": "review", "id": "premium", "condition": "input.is_premium is true and context.blocked is not true"},
@@ -183,6 +192,12 @@ def test_agent_config_workflow_keeps_definitions_and_child_dispatch_order():
     pytest.param([{"condition": "input.premium"}], id="missing-agent"),
     pytest.param([{"agent": "review", "conditon": "input.premium"}], id="misspelled-condition"),
     pytest.param([{"stop": {"output": "input"}}], id="stop-without-condition"),
+    pytest.param([{"stop": {"condition": True, "status": "failed"}}], id="unsupported-stop-status"),
+    pytest.param([{"decide": "triage"}], id="decision-without-id"),
+    pytest.param([{"decide": {"score": "Risk?", "levels": ["low"]}, "id": "risk"}], id="one-level-score"),
+    pytest.param([{"decide": {"check": "Skip?"}, "id": "skip", "on_uncertain": {"answer": "review"}}], id="no-threshold"),
+    pytest.param([{"decide": {"by": "human", "questions": {"ok": {"check": "Valid?"}}}, "id": "ok",
+                   "min_confidence": {"ok": 0.7}}], id="human-confidence"),
     pytest.param([{"choose": []}], id="empty-choice"),
     pytest.param([{"choose": [{"review": "context.premium"}]}], id="missing-fallback"),
     pytest.param([{"choose": ["review", "audit"]}], id="early-fallback"),

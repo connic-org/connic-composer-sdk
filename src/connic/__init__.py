@@ -55,6 +55,7 @@ from .core import (
     VoiceInterruptionConfig,
     VoiceTurnDetectionConfig,
 )
+from .decisions import DecisionAnswer, DecisionAnswers, decide
 from .loader import ProjectLoader
 
 __version__ = "0.1.76"
@@ -79,6 +80,9 @@ __all__ = [
     "ReplaceParams",
     "StopProcessing",
     "GuardrailResult",
+    "DecisionAnswer",
+    "DecisionAnswers",
+    "decide",
     "ProjectLoader",
     "bridge_host",
     "tools",

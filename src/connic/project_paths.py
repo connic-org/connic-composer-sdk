@@ -1,6 +1,6 @@
 from pathlib import Path
 
-PROJECT_DIRECTORIES = ("agents", "tools", "middleware", "schemas", "guardrails", "hooks", "tests", "connectors", "assets")
+PROJECT_DIRECTORIES = ("agents", "tools", "middleware", "schemas", "guardrails", "hooks", "tests", "connectors", "assets", "decisions")
 # Audio files a project may contain, such as a voice connector's hold audio.
 AUDIO_EXTENSIONS = (".mp3", ".wav")
 # Documents a deploy adds to the environment's Retrieval; folders become namespaces.

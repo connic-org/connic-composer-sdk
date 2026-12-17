@@ -95,11 +95,13 @@ my-agents/
 │   └── support-assistant.py
 ├── connectors/
 │   └── support-bot.yaml        # optional — connectors declared in code
+├── decisions/
+│   └── support-triage.yaml     # optional shared questions
 ├── schemas/
 └── requirements.txt
 ```
 
-`_defaults.yaml` is optional and can live at any depth under `agents/`. Its values are merged into every agent at that directory level and below (deeper layers and the agent file itself override earlier ones). Lists concatenate with key-aware deduplication: `tools`, `discoverable_tools`, and `approval.tools` by tool reference; `approval.inputs` by input-tool name; `mcp_servers` by server name; and `guardrails.input/output` by rule name when present. `name` and `description` are not allowed in defaults. Every agent file must still define `version`, `name`, and `description`.
+`_defaults.yaml` can live at any depth under `agents/`. Agents inherit defaults from parent directories. Settings closer to the agent override earlier ones. Tool lists merge by reference, `approval.inputs` by input name and `mcp_servers` by server name. Guardrails merge by rule name within each direction or tool. Unnamed rules accumulate. Each agent file must define `version`, `name` and `description`. Defaults cannot set `name` or `description`.
 
 ### `agents/support-assistant.yaml`
 
@@ -108,7 +110,7 @@ version: "1.0"
 
 name: support-assistant
 type: llm
-model: connic/glm-5.2
+model: connic/glm-5.2-fast
 description: "Customer support agent with billing and retrieval access"
 system_prompt: |
   You are a concise support agent.
@@ -173,7 +175,7 @@ See [Agent Configuration](https://connic.co/docs/v1/build/agent-configuration) f
 
 ### Workflows
 
-The first step receives the original request. Each subsequent step receives the last completed agent's output unless it defines a custom `input`. A skipped step leaves the current input unchanged.
+`original_input` holds the request after the workflow's input guardrails run. Unless a step defines its own `input`, it receives the last completed agent's output or `original_input` if no agent has run. A skipped step leaves the current input unchanged.
 
 ```yaml
 version: "1.0"
@@ -197,9 +199,71 @@ steps:
 
 `stop` returns the current input when the classifier flags spam. For other tickets, the workflow checks the premium flag in its own `context`. The branch uses the classifier's saved result even when the account lookup ran. `choose` runs the first matching agent and requires an unconditional fallback at the end.
 
-A step defaults to its agent name. Set an `id` to distinguish repeated calls. For names with hyphens, use bracket notation such as `steps['account-lookup'].status`. A skipped step has status `skipped` and a null output.
+An agent step uses the agent name as its ID by default. Set an `id` to distinguish repeated calls. For names with hyphens, use bracket notation such as `steps['account-lookup'].status`. A skipped step has status `skipped` and a null output.
 
 Existing `type: sequential` agents with `agents:` still run. To use workflow conditions, change the type to `workflow` and rename `agents:` to `steps:`. A workflow's `steps` list replaces any list inherited from `_defaults.yaml`. Run `connic lint` to check the agent names, conditions and step references.
+
+### Decisions
+
+Save shared questions in `decisions/support-triage.yaml`. The filename gives the decision its name.
+
+```yaml
+questions:
+  spam:
+    check: Is this an unsolicited sales pitch?
+  topic:
+    classify: Which team handles this ticket?
+    options: [billing, support]
+  urgency:
+    score: How quickly does this need attention?
+    levels: [Routine question, Work is delayed, Service is down]
+```
+
+In a workflow, a decision saves its answers under the step ID and leaves the current input available to the next agent. Here a reviewer resolves the topic if confidence falls below 0.8.
+
+```yaml
+steps:
+  - decide: support-triage
+    id: ticket
+    min_confidence: {topic: 0.8}
+    on_uncertain: {topic: review}
+  - stop:
+      condition: steps.ticket.output.spam.value
+      status: skipped
+  - agent: support-assistant
+    input:
+      request: original_input
+      topic: steps.ticket.output.topic.value
+      urgency: steps.ticket.output.urgency.value
+```
+
+The child receives those fields in `input`. In `agents/support-assistant.yaml`, select a model by urgency and expose the invoice tool only for billing requests. The last model in the list is the default.
+
+```yaml
+model:
+  - connic/glm-5.3: input.urgency >= 2.5
+  - connic/glm-5.3-flash
+tools:
+  - billing.lookup_invoice: input.topic == 'billing'
+```
+
+For a single inline question, set `decide: {check: "Is this a refund request?"}` and `id: ticket` on the step. Read `steps.ticket.output.value` for the answer. To ask a person directly, put `by: human` and a `questions` mapping under `decide`.
+
+Tools and middleware can call the same questions. Read `.value` explicitly. A score is the expected level number, starting at 1, so it can be fractional.
+
+```python
+from connic import decide
+
+async def route_ticket(text: str) -> dict:
+    answers = await decide("support-triage", input=text, min_confidence={"topic": 0.8})
+    return {
+        "topic": answers.topic.value,
+        "needs_review": answers.topic.uncertain,
+        "urgency": answers.urgency.value,
+    }
+```
+
+Use `decide.check(question, input=text)`, `decide.classify(question, options=teams, input=text)` or `decide.score(question, levels=levels, input=text)` for one question. `decide.batch(questions=questions, input=text)` accepts the same question mapping as the YAML file. Await each call.
 
 ### Tools
 
@@ -292,12 +356,48 @@ async def after(response, context):
 
 For a connic connector, list the agents it starts under `triggers`. For other types, files with `mode:` and `agents:` deploy until April 30, 2027. `connic lint` prints the `triggers`, `results`, and `calls` that replace them.
 
-### Human Input and Approvals
+For semantic search across `discoverable_tools`, set `tool_search: {rerank_model: connic/decision-1}`. The model ranks tools available to this run, including tools with no matching keywords. If the service is unavailable, the search uses keyword matches.
+
+### Guardrails and human review
+
+For topic and relevance checks, set `model: connic/decision-1` on each rule to use the decision model at €0.15 per million input tokens. Without this setting, the presets keep using the configured chat model.
 
 ```yaml
-approval:
+guardrails:
+  input:
+    - type: topic_restriction
+      allowed_topics: [billing, product support]
+      model: connic/decision-1
+      mode: block
+  output:
+    - type: relevance
+      model: connic/decision-1
+      mode: warn
+```
+
+Decisions can also trigger a review before a tool runs or a reply goes out.
+
+```yaml
+guardrails:
+  input:
+    - use: support-triage.spam
+      mode: block
+    - type: pii
+      entities: [phone]
+      mode: redact
   tools:
-    - auth.just_needs_approval
+    billing.refund:
+      - condition: param.amount > 50
+        mode: review
+        message: Approve this refund over 50?
+        timeout: 600
+        on_rejection: continue
+  output:
+    - check: Does this draft promise a refund without confirmation?
+      mode: review
+      on_rejection: rewrite
+      max_rewrites: 1
+approval:
   inputs:
     - get_mfa:
         prompt: Use this tool when authentication requires an MFA code.
@@ -309,15 +409,23 @@ approval:
   timeout: 300
 ```
 
-`approval.tools` requires approval before executing existing tools, including conditional entries such as `billing.refund: param.amount > 50`.
+`condition` runs before a question. A false condition skips the check. For a classification or score, set `when` to an expression such as `value >= 2.5` to select the answers that trigger the rule. Use `mode: review` alone to require approval on every call. Existing `approval.tools` entries still work. Run `connic lint --fix` to move them to `guardrails.tools` and check for shared settings that need a manual edit.
 
 `approval.inputs` generates tools on LLM agents that collect required text and return it to the agent. No Python function or top-level `tools` entry is needed. `prompt` describes the tool to the agent; `label` names the human input field and accepts at most 200 characters. `sensitive` defaults to `false`; enable it to mask the input and protect the response in storage and logs.
 
-Input names such as `get_mfa` are exposed unchanged. They must be unique ASCII identifiers of at most 64 characters, cannot be `search_tools` or `use_tool`, and cannot collide with `tools`, `discoverable_tools`, or `approval.tools`. Generated input tools count toward the 200-tool agent limit.
+Input names such as `get_mfa` are exposed unchanged. They must be unique ASCII identifiers of at most 64 characters, cannot be `search_tools` or `use_tool`, and cannot collide with `tools`, `discoverable_tools`, or `guardrails.tools`. Generated input tools count toward the 200-tool agent limit.
 
 Optional `params` declares arguments the agent supplies with the request. Supported types are `str`, `int`, `float`, and `bool`; every declared argument is required, and extra arguments are rejected. Omit `params` for a tool with no arguments. Parameter names must be unique ASCII identifiers and cannot be Python keywords; `context` is reserved.
 
-Scripted test approvals accept `response: "012345"` alongside `decision: approve` for input tools.
+For scripted test approvals, pair `decision: approve` with `response: "012345"` for an input tool. For a human decision, match the step ID and answer each pending question.
+
+```yaml
+approval_decisions:
+  - tool: __decision__
+    params: params.step == 'ticket'
+    decision: approve
+    answers: {topic: billing}
+```
 
 ### Middleware and Runtime Controls
 
@@ -332,7 +440,7 @@ The YAML model also supports:
 - persistent sessions
 - output schemas
 - MCP server connections
-- input and output guardrails
+- guardrails for inputs, tool calls and outputs
 
 For LLM agents, configure each request's time limit separately from the whole run:
 

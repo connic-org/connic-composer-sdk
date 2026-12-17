@@ -47,11 +47,18 @@ def _agent_summary(agent) -> dict:
             direction: [{"type": rule.type, "mode": rule.mode} for rule in getattr(config.guardrails, direction)]
             for direction in ("input", "output")
         }
+        if config.guardrails.tools:
+            summary["guardrails"]["tools"] = {
+                ref: [{"type": rule.type, "mode": rule.mode} for rule in rules]
+                for ref, rules in config.guardrails.tools.items()
+            }
     summary.update(
         variant_of=config.base_agent_name,
         apps=sorted(item.app for item in config.apps),
         mcp_servers=[{"name": server.name, "requires_credential": bool(server.credential)} for server in config.mcp_servers],
-        approval_tools=[next(iter(tool)) if isinstance(tool, dict) else tool for tool in config.approval.tools] if config.approval else [],
+        approval_tools=[
+            ref for ref, rules in config.guardrails.tools.items() if any(rule.requires_review for rule in rules)
+        ] if config.guardrails else [],
         access=_permissions(config.access),
         config_digest=_digest(config.model_dump(mode="json")),
     )
