@@ -1,5 +1,6 @@
 """Reusable decisions, workflow questions and the typed SDK entry point."""
 
+import json
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Generic, Literal, TypedDict, TypeVar
 
@@ -56,6 +57,14 @@ class DecisionQuestion(BaseModel):
         return self
 
 
+def _longest_review_value(question: DecisionQuestion) -> bool | str | int:
+    if question.options:
+        return max(question.options, key=lambda value: len(json.dumps(value, ensure_ascii=False)))
+    if question.levels:
+        return len(question.levels)
+    return False
+
+
 class DecisionDefinition(BaseModel):
     """The contents of a decisions/<name>.yaml file, or a set of inline questions."""
 
@@ -78,6 +87,14 @@ class DecisionDefinition(BaseModel):
                 raise ValueError(f"Unknown decision question '{key}'")
             if key in actions and key not in thresholds:
                 raise ValueError(f"on_uncertain requires min_confidence for '{key}'")
+        # A reviewer submits all unresolved answers in one approval response.
+        if self.by == "human" or actions:
+            largest = {
+                key: _longest_review_value(question) for key, question in self.questions.items()
+                if self.by == "human" or (key in actions and thresholds[key] > 0)
+            }
+            if len(json.dumps(largest, ensure_ascii=False, separators=(",", ":"))) > 16384:
+                raise ValueError("Human answers can exceed 16,384 JSON characters. Split the decision into smaller steps.")
         return self
 
 

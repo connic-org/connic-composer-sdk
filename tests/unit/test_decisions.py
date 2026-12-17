@@ -4,6 +4,7 @@ import pytest
 
 from connic import decide
 from connic.decisions import bind_decision_runner, resolve_decision
+from connic.workflow import resolve_decision_step
 
 
 def test_decisions_preserve_question_types_and_uncertainty_across_runner_binding():
@@ -60,3 +61,24 @@ def test_decisions_preserve_question_types_and_uncertainty_across_runner_binding
 def test_invalid_decisions_cannot_silently_change_the_answer_type_or_threshold(spec):
     with pytest.raises(ValueError):
         resolve_decision(spec, {})
+
+
+def test_human_decisions_allow_exactly_one_full_approval_response():
+    questions = {f"{i:055}": {"check": "Valid?"} for i in range(255)}
+    questions["a" * 54] = {"check": "Valid?"}
+    spec = {"questions": questions, "by": "human"}
+    # 255 entries of 64 characters, one of 63, and the closing brace.
+    assert resolve_decision(spec, {})["questions"] == questions
+    questions["a" * 55] = questions.pop("a" * 54)
+    with pytest.raises(ValueError, match="16,384"):
+        resolve_decision(spec, {})
+
+
+def test_review_size_counts_escaped_options_only_for_questions_sent_to_review():
+    questions = {f"q{i}": {"classify": "Team?", "options": ["a" * 100, '\\' * 64]} for i in range(125)}
+    definitions = {"teams": {"questions": questions, "min_confidence": dict.fromkeys(questions, 0.8)}}
+    step = {"decide": "teams", "on_uncertain": {"q0": "review"}}
+    assert resolve_decision_step(step, definitions)["questions"] == questions
+    step["on_uncertain"] = dict.fromkeys(questions, "review")
+    with pytest.raises(ValueError, match="16,384"):
+        resolve_decision_step(step, definitions)
