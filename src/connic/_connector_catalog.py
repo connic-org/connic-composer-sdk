@@ -228,7 +228,7 @@ CONFIG_FIELDS = {
 }
 
 FILE_TYPES = frozenset(['azure_service_bus', 'email', 'gmail', 'http', 'instagram', 'kafka', 'mcp', 'mqtt', 'outlook', 'rabbitmq',
-        's3', 'sqs', 'telegram', 'telnyx_messaging', 'twilio_messaging', 'websocket', 'whatsapp'])
+        's3', 'sqs', 'teams', 'telegram', 'telnyx_messaging', 'twilio_messaging', 'websocket', 'whatsapp'])
 
 CONNECTOR_SECTIONS = {
     'azure_service_bus': ('triggers', 'results'),
