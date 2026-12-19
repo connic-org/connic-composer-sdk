@@ -280,7 +280,8 @@ CONNECTION_FIELDS = {
     'gmail': frozenset(['service_account_key']),
     'google_pubsub': frozenset(['service_account_key']),
     'google_sheets': frozenset(['service_account_key']),
-    'instagram': frozenset(['access_token', 'app_secret', 'verify_token', 'webhook_url']),
+    'instagram': frozenset(['access_token', 'app_id', 'app_secret', 'appsecret_proof', 'authorized_at', 'client_business_id',
+        'managed_by_connic', 'meta_asset_id', 'meta_asset_label', 'revoked', 'verify_token', 'webhook_url']),
     'jira': frozenset(['api_token', 'email', 'site_url']),
     'kafka': frozenset(['bootstrap_servers', 'bridge_id', 'sasl_mechanism', 'sasl_password', 'sasl_username', 'security_protocol',
         'ssl_ca_pem', 'ssl_cert_pem', 'ssl_check_hostname', 'ssl_key_pem', 'ssl_password']),
@@ -310,7 +311,8 @@ CONNECTION_FIELDS = {
     'telnyx_messaging': frozenset(['api_key', 'public_key']),
     'twilio': frozenset(['account_sid', 'auth_token', 'region']),
     'twilio_messaging': frozenset(['account_sid', 'auth_token', 'region']),
-    'whatsapp': frozenset(['access_token', 'app_id', 'app_secret', 'verify_token', 'waba_id']),
+    'whatsapp': frozenset(['access_token', 'app_id', 'app_secret', 'appsecret_proof', 'authorized_at', 'managed_by_connic',
+        'meta_asset_id', 'meta_asset_label', 'revoked', 'verify_token', 'waba_id']),
 }
 
 BRIDGE_TYPES = frozenset(['email', 'http', 'kafka', 'mqtt', 'postgres', 'rabbitmq', 's3', 'sqs'])
