@@ -287,6 +287,12 @@ def export_invoice(invoice_id: str) -> ToolFile:
 
 `ToolFile` accepts exactly one of `data` (inline bytes) or `uri`. It also carries an optional `name` and `size_bytes`; inline byte size is inferred and an explicitly supplied size must match. A tool may return one `ToolFile` or include files alongside JSON and text values in a list or tuple. Raw `bytes` are rejected because they do not identify a MIME type; wrap them in `ToolFile(data=..., mime_type=...)`.
 
+For [video analysis](https://connic.co/docs/v1/build/connic-models#video-input), return MP4, MOV or WebM bytes from a custom tool, for example `ToolFile(data=clip_bytes, mime_type="video/mp4")`. connic does not fetch video URLs. For a clip in project files, the agent can call `file_read(path)` directly.
+
+Run attachments and files the agent reads directly with `file_read` support the same formats and share a limit of 50 files and 32 MiB per run. Videos from custom tools also count toward the 32 MiB limit. In custom code, `file_read` returns raw bytes for any file type.
+
+Run attachments and tool results share a limit of three clips per turn. connic tracks motion and selects up to 24 timestamped frames across the clips, prioritizing sudden changes. The overview omits audio. The agent can call `inspect_video` up to twice per turn to check a shorter interval or zoom in. Session history excludes the videos and sampled frames.
+
 The SDK also exposes predefined connic tools such as the ones documented in [Predefined Tools](https://connic.co/docs/v1/build/tools):
 
 - `trigger_agent`
@@ -316,7 +322,7 @@ This includes `web_browser_open`, `web_browser_observe`, `web_browser_read`, `we
 
 Each run uses one browser, selected automatically for every browser tool call. Calling `web_browser_open` again returns "Browser already open"; use `web_browser_tabs` for additional pages. The browser closes when its run ends. Runs attached to the same connic session reuse saved cookies and local storage when `session.browser` is enabled.
 
-The agent can type into the focused field, hold and release keys, double-click, hover, check boxes, wait for text, URLs or elements, switch tabs and popups, and handle browser dialogs. `web_browser_observe` can limit the snapshot to interactive elements or a CSS selector. `web_browser_read()` returns the current page as Markdown. `web_browser_eval(script)` runs JavaScript in the current page and returns its JSON result; `script_path` runs a script of up to 8 MiB from project files and `save_to` stores the full result there. `web_browser_console()` returns recent console messages and JavaScript errors. `web_browser_network(action)` records the requests the page makes and returns their response bodies, or saves a body or a HAR file to project files, with `Authorization`, `Cookie`, `Set-Cookie`, and `Proxy-Authorization` header values redacted. Screenshots are sent as images to vision-capable text and voice models.
+The agent can type into the focused field, hold and release keys, double-click, hover, check boxes, wait for text, URLs or elements, switch tabs and popups, and handle browser dialogs. `web_browser_observe` can limit the snapshot to interactive elements or a CSS selector. `web_browser_read()` returns the current page as Markdown. `web_browser_eval(script)` runs JavaScript in the current page and returns its JSON result; `script_path` runs a script of up to 8 MiB from project files and `save_to` stores the full result there. `web_browser_console()` returns recent console messages and JavaScript errors. `web_browser_network(action)` records the requests the page makes and returns their response bodies, or saves a body or a HAR file to project files, with `Authorization`, `Cookie`, `Set-Cookie`, and `Proxy-Authorization` header values redacted. For screenshots, check which [connic models accept images](https://connic.co/docs/v1/build/connic-models#available-models).
 
 `web_browser_download(target, include_content=..., save_to=None)` keeps the downloaded file in the browser session and returns `download_id`, `name`, and `mime_type`. Set `include_content=True` to also return the file as an attachment, or `False` for metadata only. `web_browser_pdf(include_content=..., save_to=None)` saves the current page as a PDF the same way. Downloads and PDFs are limited to 25 MiB, or 100 MiB with `save_to`. Set `save_to` to also store the file in project files; the result includes `saved_path`. A path ending in `/` keeps the downloaded filename in that folder. Files over 25 MiB are saved without an attachment. Files remain available in the browser until the session closes.
 
@@ -356,11 +362,11 @@ async def after(response, context):
 
 For a connic connector, list the agents it starts under `triggers`. For other types, files with `mode:` and `agents:` deploy until April 30, 2027. `connic lint` prints the `triggers`, `results`, and `calls` that replace them.
 
-For semantic search across `discoverable_tools`, set `tool_search: {rerank_model: connic/decision-1}`. The model ranks tools available to this run, including tools with no matching keywords. If the service is unavailable, the search uses keyword matches.
+For semantic search across `discoverable_tools`, set `tool_search: {rerank_model: connic/decision-1}`. The search uses the [decision model](https://connic.co/docs/v1/build/connic-models#decision-model) to rank available tools, including tools with no matching keywords. If the service is unavailable, the search uses keyword matches.
 
 ### Guardrails and human review
 
-For topic and relevance checks, set `model: connic/decision-1` on each rule to use the decision model at €0.15 per million input tokens. Without this setting, the presets keep using the configured chat model.
+For topic and relevance checks, set `model: connic/decision-1` on each rule to use the [decision model](https://connic.co/docs/v1/build/connic-models#decision-model). Without this setting, the presets keep using the configured chat model.
 
 ```yaml
 guardrails:
