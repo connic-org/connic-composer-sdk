@@ -291,7 +291,7 @@ For [video analysis](https://connic.co/docs/v1/build/connic-models#video-input),
 
 Run attachments and files the agent reads directly with `file_read` support the same formats and share a limit of 50 files and 32 MiB per run. Videos from custom tools also count toward the 32 MiB limit. In custom code, `file_read` returns raw bytes for any file type.
 
-Run attachments and tool results share a limit of three clips per turn. connic tracks motion and selects up to 24 timestamped frames across the clips, prioritizing sudden changes. The overview omits audio. The agent can call `inspect_video` up to twice per turn to check a shorter interval or zoom in. Session history excludes the videos and sampled frames.
+Run attachments and tool results share a limit of three clips per run. connic tracks motion and selects up to 24 timestamped frames across the clips, prioritizing sudden changes. The overview omits audio. The agent can call `inspect_video` up to twice per run to check a shorter interval or zoom in. Session history excludes the videos and sampled frames.
 
 The SDK also exposes predefined connic tools such as the ones documented in [Predefined Tools](https://connic.co/docs/v1/build/tools):
 

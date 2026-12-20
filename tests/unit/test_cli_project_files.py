@@ -12,6 +12,7 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
+import httpx
 import pytest
 from click.testing import CliRunner
 
@@ -3809,7 +3810,7 @@ def test_test_command_keeps_session_open_after_initial_upload_validation_error(t
     result = CliRunner().invoke(cli.main, ["dev", "--quick"])
 
     assert result.exit_code == 0, result.output
-    assert ("POST", "/test-sessions/sess_123/files", {"json": None, "files": True, "timeout": 60.0}) not in requests
+    assert not any(method == "POST" and path == "/test-sessions/sess_123/files" for method, path, _ in requests)
     assert ("OBSERVER_START", None, None) in requests
     assert "File validation failed:" in result.output
     assert "local.sqlite: File type '.sqlite' not allowed" in result.output
@@ -3969,6 +3970,8 @@ def test_test_command_debounces_watched_file_change_and_reuploads_project(tmp_pa
 
     assert result.exit_code == 0, result.output
     assert len(uploaded_files) == 2
+    upload_timeouts = [data["timeout"] for method, path, data in requests if method == "POST" and path.endswith("/files")]
+    assert upload_timeouts == [httpx.Timeout(connect=30, read=600, write=600, pool=30)] * 2
     assert "Creating ephemeral environment (will be deleted on exit)" in result.output
     assert "Detected change: support.yaml" in result.output
     assert "Files changed, uploading" in result.output

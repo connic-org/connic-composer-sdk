@@ -65,6 +65,7 @@ SKILL_DESTINATION = Path(".agents/skills/connic")
 CLAUDE_SKILL_DESTINATION = Path(".claude/skills/connic")
 SKILL_DESTINATIONS = (SKILL_DESTINATION, CLAUDE_SKILL_DESTINATION)
 AI_AGENT_SETUP_URL = f"{DEFAULT_BASE_URL.rstrip('/')}/docs/v1/ai-agent-setup"
+_TEST_REQUEST_TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=600.0, pool=30.0)
 
 
 class _DevUploadResult(NamedTuple):
@@ -2643,7 +2644,7 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
             upload_resp = client.post(
                 f"/test-sessions/{session_id}/files",
                 files={"file": ("files.tar.gz", content, "application/gzip")},
-                timeout=60.0,
+                timeout=_TEST_REQUEST_TIMEOUT,
             )
             
             if upload_resp.status_code == 200:
@@ -3162,9 +3163,7 @@ def test(env: str | None, filter_name: str | None, coverage: bool, as_json: bool
         _fail_and_exit("No tests/ directory found in project — nothing to run.")
 
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    # Long read timeout: image builds can take several minutes.
-    test_timeout = httpx.Timeout(connect=30.0, read=600.0, write=600.0, pool=30.0)
-    with httpx.Client(base_url=api_url, headers=headers, timeout=test_timeout) as client:
+    with httpx.Client(base_url=api_url, headers=headers, timeout=_TEST_REQUEST_TIMEOUT) as client:
         # Resolve target env. If no --env given, use the default standard env's
         # test_environment_id, falling back to the env itself.
         if env is None:
