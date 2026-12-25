@@ -1200,8 +1200,11 @@ async def file_write(
                    else guessed from the file name.
         metadata: Custom fields to filter on later, e.g. {"status": "pending"}.
                   Keys must not start with "_".
-        overwrite: Replace an existing file at this path. Without it, an
-                   existing path gets a numbered name such as "summary (2).md".
+        overwrite: Set to True to replace an existing file. Under access.files, creating
+                   a file requires write. Replacing one also requires read and update.
+                   If the path is taken, the new file gets a numbered name such as
+                   "summary (2).md" when overwrite is False or the agent can't
+                   read the existing file.
         input_file: Save a file attached to the run input instead of content:
                     its name or number, such as "invoice.pdf" or "2".
 
