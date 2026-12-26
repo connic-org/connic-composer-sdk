@@ -31,7 +31,6 @@ Middleware:
         pass
 """
 
-# Predefined tools module - for use in custom tools
 from . import tools
 from .bridge import bridge_host
 from .core import (

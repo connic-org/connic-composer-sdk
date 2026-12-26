@@ -562,7 +562,13 @@ def test_approval_inputs_require_an_llm_agent(agent_type):
 
 def test_agent_access_rules_see_user_context_session_and_lookups():
     cfg = AgentConfig(**_llm_agent(
+        apps=[{"app": "reports"}],
         access={
+            "apps": {"reports": {
+                "read": "instance.metadata.team in teams", "insert": True,
+                "update": "instance.metadata.owner == user.id and new.size < 1000",
+                "set": {"owner": "user.id"},
+            }},
             "database": {
                 "*": {"read": True},
                 "notes": {
@@ -578,6 +584,11 @@ def test_agent_access_rules_see_user_context_session_and_lookups():
     ))
 
     assert cfg.access_rules() == {
+        "apps": {"reports": {
+            "read": "instance.metadata.team in teams", "insert": "true",
+            "update": "instance.metadata.owner == user.id and new.size < 1000",
+            "set": {"owner": "user.id"},
+        }},
         "database": {
             "*": {"read": "true"},
             "notes": {
@@ -596,6 +607,7 @@ def test_agent_access_rules_see_user_context_session_and_lookups():
     ("changes", "message"),
     [
         ({"access": {"runs": {"read": True}}}, "Extra inputs are not permitted"),
+        ({"access": {"apps": {"reports": {"read": True}}}}, "access.apps.reports"),
         ({"access": {"database": {"notes": {"read": "member.role == 'x'"}}}}, "access.database.notes.read: unknown name 'member'"),
         ({"access": {"files": {"uploads": {"write": "file.size < 1"}}}}, "access.files.uploads.write: 'file' isn't available here"),
         ({"access": {"database": {}}, "database": {"prevent_write": True}}, "Use access or the deprecated database, retrieval and files, not both"),

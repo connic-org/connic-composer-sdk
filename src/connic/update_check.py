@@ -109,15 +109,11 @@ class UpdateStatus:
         return UpdateAction.NONE
 
 
-def _parse_version(version_str: str) -> Version:
-    return Version(version_str)
-
-
 def _is_newer(candidate: str | None, current: str | None) -> bool:
     if not candidate or not current:
         return False
     try:
-        return _parse_version(candidate) > _parse_version(current)
+        return Version(candidate) > Version(current)
     except InvalidVersion:
         return False
 
@@ -156,18 +152,6 @@ def _read_cache() -> dict | None:
     ):
         return data
     return None
-
-
-def _write_cache(latest_version: str, latest_skill_version: str | None = None) -> None:
-    data = _load_cache()
-    data.update(
-        {
-            "last_check": time.time(),
-            "latest_sdk_version": latest_version,
-            "latest_skill_version": latest_skill_version,
-        }
-    )
-    _save_cache(data)
 
 
 def reminders_enabled() -> bool:
@@ -241,7 +225,7 @@ def _fetch_remote_versions(
         response = httpx.get(PYPI_URL, timeout=3)
         response.raise_for_status()
         fetched_sdk = response.json()["info"]["version"]
-        _parse_version(fetched_sdk)
+        Version(fetched_sdk)
         latest_sdk = fetched_sdk
         sdk_check_succeeded = True
     except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError, InvalidVersion):
@@ -252,7 +236,7 @@ def _fetch_remote_versions(
         response.raise_for_status()
         fetched_skill = _skill_version(response.text)
         if fetched_skill is not None:
-            _parse_version(fetched_skill)
+            Version(fetched_skill)
             latest_skill = fetched_skill
             skill_check_succeeded = True
     except (httpx.HTTPError, OSError, InvalidVersion):
@@ -262,7 +246,7 @@ def _fetch_remote_versions(
         response = httpx.get(PLUGIN_URL, timeout=3)
         response.raise_for_status()
         fetched_plugin = response.json()["version"]
-        _parse_version(fetched_plugin)
+        Version(fetched_plugin)
         latest_plugin = fetched_plugin
         plugin_check_succeeded = True
     except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError, InvalidVersion):
@@ -367,7 +351,7 @@ def _plugin_needs_update(
     if installation.version is None:
         return True
     try:
-        return _parse_version(latest_plugin_version) > _parse_version(installation.version)
+        return Version(latest_plugin_version) > Version(installation.version)
     except InvalidVersion:
         return True
 

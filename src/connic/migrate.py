@@ -52,6 +52,8 @@ ADK_YAML_AGENT_KEYS = {
     "agents",
 }
 LANGCHAIN_AGENT_CALLS = {"create_agent", "create_react_agent"}
+ADK_WORKFLOW_CLASSES = {"SequentialAgent", "ParallelAgent", "LoopAgent"}
+ADK_AGENT_CLASSES = {"Agent", "LlmAgent", *ADK_WORKFLOW_CLASSES}
 MAX_FORMAT_DIMENSION = 4096
 MAX_FORMAT_OUTPUT = 1024 * 1024
 
@@ -152,9 +154,9 @@ def _is_hidden_or_skipped(path: Path, root: Path) -> bool:
     return any(part.startswith(".") or part in MIGRATION_SKIP_DIRS for part in relative_parts)
 
 
-def _collect_python_files(root: Path) -> list[Path]:
+def _collect_files(root: Path, pattern: str) -> list[Path]:
     files = []
-    for file_path in root.rglob("*.py"):
+    for file_path in root.rglob(pattern):
         if _is_hidden_or_skipped(file_path, root):
             continue
         contained_source(file_path, root)
@@ -162,14 +164,12 @@ def _collect_python_files(root: Path) -> list[Path]:
     return sorted(files)
 
 
+def _collect_python_files(root: Path) -> list[Path]:
+    return _collect_files(root, "*.py")
+
+
 def _collect_yaml_files(root: Path) -> list[Path]:
-    files = []
-    for file_path in root.rglob("*.yaml"):
-        if _is_hidden_or_skipped(file_path, root):
-            continue
-        contained_source(file_path, root)
-        files.append(file_path)
-    return sorted(set(files))
+    return _collect_files(root, "*.yaml")
 
 
 def _build_module_name_variants(root: Path, file_path: Path) -> list[str]:
@@ -202,10 +202,7 @@ def _build_module_lookup(root: Path, python_files: list[Path]) -> ModuleLookup:
 
 
 def _parse_module_info(file_path: Path) -> ModuleInfo | None:
-    try:
-        source = file_path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        source = file_path.read_text(encoding="utf-8", errors="ignore")
+    source = file_path.read_text(encoding="utf-8", errors="ignore")
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -342,6 +339,18 @@ def _resolve_string_from_binding(
     seen: set[tuple[Path, str]],
 ) -> str | None:
     source_file, symbol_name = _resolve_imported_symbol_source(binding, current_file, module_lookup)
+    return _resolve_module_string(source_file, symbol_name, module_lookup, module_cache, seen)
+
+
+def _resolve_module_string(
+    source_file: Path | None,
+    symbol_name: str | None,
+    module_lookup: ModuleLookup,
+    module_cache: dict[Path, ModuleInfo | None],
+    seen: set[tuple[Path, str]],
+    *,
+    call: bool = False,
+) -> str | None:
     if not source_file or not symbol_name:
         return None
     other_module = _get_cached_module_info(source_file, module_cache)
@@ -350,7 +359,7 @@ def _resolve_string_from_binding(
         return None
     seen.add(seen_key)
     assigned = other_module.assignments.get(symbol_name)
-    if assigned is not None:
+    if not call and assigned is not None:
         return _resolve_string_expr(assigned, other_module, module_lookup, module_cache, seen)
     function_node = other_module.functions.get(symbol_name)
     if function_node is not None:
@@ -398,20 +407,7 @@ def _resolve_string_expr(
         binding = module_info.imports.get(expr.value.id)
         if binding:
             source_file = _resolve_module_alias_source(binding, module_info.path, module_lookup)
-            other_module = _get_cached_module_info(source_file, module_cache) if source_file else None
-            seen_key = (other_module.path.resolve(), expr.attr) if other_module else None
-            if other_module is None or seen_key in seen:
-                return None
-            seen.add(seen_key)
-            assigned = other_module.assignments.get(expr.attr)
-            if assigned is not None:
-                return _resolve_string_expr(assigned, other_module, module_lookup, module_cache, seen)
-            function_node = other_module.functions.get(expr.attr)
-            if function_node is not None:
-                return _resolve_function_return_string(function_node, other_module, module_lookup, module_cache, seen)
-            reexport = other_module.imports.get(expr.attr)
-            if reexport is not None:
-                return _resolve_string_from_binding(reexport, other_module.path, module_lookup, module_cache, seen)
+            return _resolve_module_string(source_file, expr.attr, module_lookup, module_cache, seen)
     if isinstance(expr, ast.Call):
         call_name = _get_call_name(expr.func)
         if call_name == "init_chat_model" and expr.args:
@@ -449,17 +445,7 @@ def _resolve_string_expr(
                 binding = module_info.imports.get(expr.func.value.id)
                 if binding:
                     source_file = _resolve_module_alias_source(binding, module_info.path, module_lookup)
-                    other_module = _get_cached_module_info(source_file, module_cache) if source_file else None
-                    if other_module:
-                        seen_key = (other_module.path.resolve(), expr.func.attr)
-                        if seen_key in seen:
-                            return None
-                        seen.add(seen_key)
-                        if expr.func.attr in other_module.functions:
-                            return _resolve_function_return_string(other_module.functions[expr.func.attr], other_module, module_lookup, module_cache, seen)
-                        reexport = other_module.imports.get(expr.func.attr)
-                        if reexport is not None:
-                            return _resolve_string_from_binding(reexport, other_module.path, module_lookup, module_cache, seen)
+                    return _resolve_module_string(source_file, expr.func.attr, module_lookup, module_cache, seen, call=True)
         for keyword in expr.keywords:
             if keyword.arg == "model":
                 return _resolve_string_expr(keyword.value, module_info, module_lookup, module_cache, seen)
@@ -484,12 +470,6 @@ def _normalize_model_name(raw_model: str | None) -> str | None:
             if provider == key and lowered == key:
                 return model
             return f"{provider}/{model}"
-    if lowered.startswith("gpt-"):
-        return f"openai/{model}"
-    if lowered.startswith("claude"):
-        return f"anthropic/{model}"
-    if lowered.startswith("gemini"):
-        return f"gemini/{model}"
     return model
 
 
@@ -506,7 +486,7 @@ def _sanitize_agent_name(value: str | None, fallback: str) -> str:
     return slug
 
 
-def _dedupe_agent_names(agents: list[AgentCandidate]) -> dict[str, str]:
+def _dedupe_agent_names(agents: list[AgentCandidate]) -> None:
     used: set[str] = set()
     source_key_map: dict[str, str] = {}
     for index, agent in enumerate(agents, start=1):
@@ -527,7 +507,6 @@ def _dedupe_agent_names(agents: list[AgentCandidate]) -> dict[str, str]:
         for ref in agent.agent_ref_keys:
             resolved_refs.append(source_key_map.get(ref, _sanitize_agent_name(ref, ref)))
         agent.agent_ref_keys = resolved_refs
-    return source_key_map
 
 
 def _resolve_absolute_module_path(module_name: str | None, module_lookup: ModuleLookup) -> Path | None:
@@ -536,14 +515,12 @@ def _resolve_absolute_module_path(module_name: str | None, module_lookup: Module
     return module_lookup.by_name.get(module_name)
 
 
-def _resolve_neighbor_module_path(current_file: Path, module_name: str | None, module_lookup: ModuleLookup) -> Path | None:
+def _resolve_local_module_path(current_file: Path, module_name: str | None, module_lookup: ModuleLookup) -> Path | None:
     if not module_name:
         return None
-    target = current_file.parent.joinpath(*module_name.split("."))
-    for candidate in (target.with_suffix(".py"), target / "__init__.py"):
-        if source := module_lookup.by_path.get(candidate.absolute()):
-            return source
-    return None
+    return _resolve_absolute_module_path(module_name, module_lookup) or _resolve_relative_module_path(
+        current_file, 1, module_name, module_lookup
+    )
 
 
 def _resolve_relative_module_path(current_file: Path, level: int, module_name: str | None, module_lookup: ModuleLookup) -> Path | None:
@@ -569,9 +546,7 @@ def _resolve_imported_symbol_source(
     if binding.level:
         module_path = _resolve_relative_module_path(current_file, binding.level, binding.module, module_lookup)
         return module_path, binding.name
-    module_path = _resolve_absolute_module_path(binding.module, module_lookup)
-    if module_path is None:
-        module_path = _resolve_neighbor_module_path(current_file, binding.module, module_lookup)
+    module_path = _resolve_local_module_path(current_file, binding.module, module_lookup)
     return module_path, binding.name
 
 
@@ -610,7 +585,7 @@ def _resolve_module_alias_source(
     module_lookup: ModuleLookup,
 ) -> Path | None:
     if binding.kind == "import":
-        return _resolve_absolute_module_path(binding.module, module_lookup) or _resolve_neighbor_module_path(current_file, binding.module, module_lookup)
+        return _resolve_local_module_path(current_file, binding.module, module_lookup)
     if binding.level:
         target = binding.name if not binding.module else f"{binding.module}.{binding.name}"
         return _resolve_relative_module_path(current_file, binding.level, target, module_lookup)
@@ -826,13 +801,7 @@ def _resolve_name_list(
         seen.add(expr.id)
         assigned = module_info.assignments.get(expr.id)
         if assigned is not None:
-            if isinstance(assigned, ast.Call) and _get_call_name(assigned.func) in {
-                "Agent",
-                "LlmAgent",
-                "SequentialAgent",
-                "ParallelAgent",
-                "LoopAgent",
-            }:
+            if isinstance(assigned, ast.Call) and _get_call_name(assigned.func) in ADK_AGENT_CLASSES:
                 return [_python_agent_source_id(module_info.path, expr.id)]
             return _resolve_name_list(assigned, module_info, module_lookup, seen)
         binding = module_info.imports.get(expr.id)
@@ -856,12 +825,11 @@ def _extract_adk_agents(module_info: ModuleInfo, module_lookup: ModuleLookup) ->
     agents: list[AgentCandidate] = []
     module_cache: dict[Path, ModuleInfo | None] = {module_info.path: module_info}
     module_names = [name for name, path in module_lookup.by_name.items() if path == module_info.path]
-    supported_calls = {"Agent", "LlmAgent", "SequentialAgent", "ParallelAgent", "LoopAgent"}
     for node in module_info.tree.body:
         if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
             continue
         call_name = _get_call_name(node.value.func)
-        if call_name not in supported_calls:
+        if call_name not in ADK_AGENT_CLASSES:
             continue
         target_names = [target.id for target in node.targets if isinstance(target, ast.Name)]
         target_name = target_names[0] if target_names else module_info.path.stem
@@ -882,7 +850,7 @@ def _extract_adk_agents(module_info: ModuleInfo, module_lookup: ModuleLookup) ->
             module_lookup,
         )
         agent_type = "llm"
-        if call_name in {"SequentialAgent", "ParallelAgent", "LoopAgent"} and sub_agents:
+        if call_name in ADK_WORKFLOW_CLASSES and sub_agents:
             agent_type = "workflow"
             if call_name != "SequentialAgent":
                 notes.append(f"Original ADK agent used {call_name}. Review the connic workflow, which runs each step once in order.")
@@ -928,12 +896,7 @@ def _extract_adk_yaml_agents(yaml_files: list[Path]) -> list[AgentCandidate]:
             continue
         if not isinstance(data, dict):
             continue
-        lower_name = yaml_file.name.lower()
-        has_signature_key = any(key in data for key in ADK_YAML_AGENT_KEYS)
-        looks_like_agent_file = "agent" in lower_name or lower_name == "root_agent.yaml"
-        if not has_signature_key and not looks_like_agent_file:
-            continue
-        if not has_signature_key:
+        if not any(key in data for key in ADK_YAML_AGENT_KEYS):
             continue
         name = data.get("name") or data.get("agent_name") or data.get("id") or yaml_file.stem
         instruction = data.get("instruction") or data.get("system_instruction") or data.get("system_prompt")
@@ -964,10 +927,9 @@ def _extract_adk_yaml_agents(yaml_files: list[Path]) -> list[AgentCandidate]:
                     agent_refs.append(f"code:{item['code']}")
         raw_agent_class = data.get("agent_class")
         agent_class = raw_agent_class.rsplit(".", 1)[-1] if isinstance(raw_agent_class, str) else None
-        workflow_classes = {"SequentialAgent", "ParallelAgent", "LoopAgent"}
         is_llm_with_children = bool(agent_refs) and (agent_class in {"Agent", "LlmAgent"} or model)
         agent_type = "llm" if is_llm_with_children or not agent_refs else "workflow"
-        if agent_class in workflow_classes:
+        if agent_class in ADK_WORKFLOW_CLASSES:
             agent_type = "workflow"
             if agent_class != "SequentialAgent":
                 notes.append(f"Original ADK YAML agent used {agent_class}. Review the connic workflow, which runs each step once in order.")
@@ -1274,35 +1236,9 @@ def _extract_module_subset(
     used_import_names: set[str] = set()
     notes: list[str] = []
 
-    def collect_assignment(name: str):
-        if name in selected_assignments:
-            return
-        assignment = module_info.assignments.get(name)
-        if assignment is None:
-            return
-        selected_assignments.add(name)
-        assignment_node = _find_assignment_node(module_info, name)
-        for dependency in _gather_local_dependency_names(module_info, assignment_node or assignment):
-            if dependency in module_info.functions:
-                collect_function(dependency)
-            elif dependency in module_info.assignments:
-                collect_assignment(dependency)
-            elif dependency in module_info.classes:
-                collect_class(dependency)
-            elif dependency in module_info.imports:
-                used_import_names.add(dependency)
-
-    def collect_function(name: str):
-        if name in selected_functions:
-            return
-        function_node = module_info.functions.get(name)
-        if function_node is None:
-            notes.append(f"Missing source for tool function '{name}'.")
-            return
-        selected_functions.add(name)
-        wrapper_rewrite = wrapper_rewrites.get(name)
-        for dependency in _gather_local_dependency_names(module_info, function_node):
-            if wrapper_rewrite and dependency == wrapper_rewrite.source_agent_name:
+    def collect_dependencies(node: ast.AST, wrapper: AgentWrapperRewrite | None = None):
+        for dependency in _gather_local_dependency_names(module_info, node):
+            if wrapper and dependency == wrapper.source_agent_name:
                 continue
             if dependency in module_info.functions:
                 collect_function(dependency)
@@ -1313,22 +1249,27 @@ def _extract_module_subset(
             elif dependency in module_info.imports:
                 used_import_names.add(dependency)
 
+    def collect_assignment(name: str):
+        if name in selected_assignments:
+            return
+        selected_assignments.add(name)
+        collect_dependencies(_find_assignment_node(module_info, name) or module_info.assignments[name])
+
+    def collect_function(name: str):
+        if name in selected_functions:
+            return
+        function_node = module_info.functions.get(name)
+        if function_node is None:
+            notes.append(f"Missing source for tool function '{name}'.")
+            return
+        selected_functions.add(name)
+        collect_dependencies(function_node, wrapper_rewrites.get(name))
+
     def collect_class(name: str):
         if name in selected_classes:
             return
-        class_node = module_info.classes.get(name)
-        if class_node is None:
-            return
         selected_classes.add(name)
-        for dependency in _gather_local_dependency_names(module_info, class_node):
-            if dependency in module_info.functions:
-                collect_function(dependency)
-            elif dependency in module_info.assignments:
-                collect_assignment(dependency)
-            elif dependency in module_info.classes:
-                collect_class(dependency)
-            elif dependency in module_info.imports:
-                used_import_names.add(dependency)
+        collect_dependencies(module_info.classes[name])
 
     for function_name in function_names:
         collect_function(function_name)
@@ -1363,9 +1304,7 @@ def _extract_module_subset(
             ordered_nodes.append((parent.lineno, segment))
 
     for name in selected_functions:
-        function_node = module_info.functions.get(name)
-        if function_node is None:
-            continue
+        function_node = module_info.functions[name]
         rewrite = wrapper_rewrites.get(name)
         if rewrite:
             segment = _render_langchain_agent_wrapper(module_info, function_node, rewrite)
@@ -1375,9 +1314,7 @@ def _extract_module_subset(
             ordered_nodes.append((function_node.lineno, segment))
 
     for name in selected_classes:
-        class_node = module_info.classes.get(name)
-        if class_node is None:
-            continue
+        class_node = module_info.classes[name]
         segment = _source_with_preserved_decorators(module_info, class_node)
         if segment:
             ordered_nodes.append((class_node.lineno, segment))
@@ -1423,9 +1360,7 @@ def _rewrite_local_imports(
     for node in ast.walk(tree):
         rewritten: str | None = None
         if isinstance(node, ast.ImportFrom) and not node.level and node.module:
-            dependency_path = _resolve_absolute_module_path(node.module, module_lookup)
-            if dependency_path is None:
-                dependency_path = _resolve_neighbor_module_path(source_file, node.module, module_lookup)
+            dependency_path = _resolve_local_module_path(source_file, node.module, module_lookup)
             if dependency_path is not None and dependency_path.is_relative_to(source_root):
                 destination_relative = _tool_destination_relative(source_root, dependency_path)
                 migrated_module = f"tools.{_tool_module_name_from_relative(destination_relative)}"
@@ -1434,9 +1369,7 @@ def _rewrite_local_imports(
             rewritten_imports = []
             changed = False
             for alias in node.names:
-                dependency_path = _resolve_absolute_module_path(alias.name, module_lookup)
-                if dependency_path is None:
-                    dependency_path = _resolve_neighbor_module_path(source_file, alias.name, module_lookup)
+                dependency_path = _resolve_local_module_path(source_file, alias.name, module_lookup)
                 if dependency_path is None or not dependency_path.is_relative_to(source_root):
                     rewritten_imports.append(ast.unparse(ast.Import(names=[alias])))
                     continue
@@ -1497,11 +1430,7 @@ def _collect_local_module_dependencies(
             dependency_path, _ = _resolve_imported_symbol_source(binding, source_file, module_lookup)
         if dependency_path is None:
             continue
-        try:
-            dependency_path.relative_to(source_root)
-        except ValueError:
-            continue
-        if dependency_path == source_file:
+        if dependency_path == source_file or not dependency_path.is_relative_to(source_root):
             continue
         dependencies.add(dependency_path)
         dependencies.update(
@@ -1619,14 +1548,6 @@ def _render_agent_yaml(agent: AgentCandidate) -> str:
     return yaml.safe_dump(data, sort_keys=False, allow_unicode=False)
 
 
-def _is_same_or_nested_path(candidate: Path, parent: Path) -> bool:
-    try:
-        candidate.resolve().relative_to(parent.resolve())
-        return True
-    except ValueError:
-        return False
-
-
 def _build_migration_candidates(source_root: Path) -> tuple[str, list[str], list[AgentCandidate], dict[Path, ModuleInfo]]:
     python_files = _collect_python_files(source_root)
     yaml_files = _collect_yaml_files(source_root)
@@ -1691,8 +1612,6 @@ def _write_migrated_tools(
     wrapper_rewrites: dict[Path, dict[str, AgentWrapperRewrite]] = {}
     for agent in agents:
         for tool in agent.tool_candidates:
-            if tool.ref and tool.source_file is None:
-                continue
             if tool.source_file is None:
                 continue
             source_to_functions.setdefault(tool.source_file, set()).add(tool.function_name)
@@ -1819,9 +1738,6 @@ def register_migrate_command(main: click.Group, write_essential_files: WriteEsse
         if destination_path is None:
             destination_path = click.prompt(click.style("  New connic project path", fg="yellow"), type=click.Path(path_type=Path, file_okay=False))
 
-        if source_path is None or destination_path is None:
-            _fail_and_exit("Source path and destination path are required.")
-
         source_root = source_path.expanduser().resolve()
         destination_root = destination_path.expanduser().resolve()
 
@@ -1831,7 +1747,7 @@ def register_migrate_command(main: click.Group, write_essential_files: WriteEsse
             _fail_and_exit(f"Source path '{source_root}' is not a directory.")
         if source_root == destination_root:
             _fail_and_exit("Source path and destination path must be different.")
-        if _is_same_or_nested_path(destination_root, source_root):
+        if destination_root.is_relative_to(source_root):
             _fail_and_exit("Destination path cannot be inside the source project.")
         if destination_root.exists() and any(destination_root.iterdir()):
             _fail_and_exit(f"Destination path '{destination_root}' already exists and is not empty.")

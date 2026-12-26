@@ -23,7 +23,8 @@ async def trigger_agent(
     agent_name: str,
     payload: Union[Dict[str, Any], List[Any], str],
     wait_for_response: bool = True,
-    timeout_seconds: int = 60
+    timeout_seconds: int | None = None,
+    cancel_on_timeout: bool = False,
 ) -> dict:
     """
     Trigger another agent within the same project/environment.
@@ -32,11 +33,16 @@ async def trigger_agent(
         agent_name: Name of the agent to trigger
         payload: The data to send to the agent. Pass a dict or list for
                  structured data, or a string for plain text or JSON-encoded data.
-        wait_for_response: If True, wait for the agent to complete and return its response
-        timeout_seconds: Maximum time to wait for response (only if wait_for_response=True)
+        wait_for_response: Wait for the triggered run to finish. If False, return its ID immediately.
+        timeout_seconds: Maximum wait in seconds, including queue time. Defaults to the
+            time left in the calling run. Set a shorter wait to handle a timeout.
+        cancel_on_timeout: Request cancellation of the triggered run if the wait expires.
+            Defaults to False. Ignored when wait_for_response is False.
 
     Returns:
-        dict with 'run_id' and optionally 'response', 'status', 'error' if wait_for_response=True
+        A dict with 'run_id' and, when waiting, 'status' and any 'response' or 'error'.
+        If the wait expires, 'status' is 'timeout'. With cancel_on_timeout=True,
+        'cancel_status' reports the outcome of the cancellation request.
 
     Example:
         result = await trigger_agent(
@@ -1162,6 +1168,51 @@ async def file_list(
     )
 
 
+async def file_read_text(
+    path: str,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+    ranges: Optional[List[List[int]]] = None,
+    cursor: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read UTF-8 sections with their original line endings and the version to pass to file_patch.
+
+    Lines start at one and both endpoints are inclusive. Supply start_line and end_line or
+    ordered, non-overlapping ranges like [[1, 25], [61, 90]]. Repeat with next_cursor to continue.
+    """
+    raise RuntimeError("file_read_text is available when testing with the connic CLI or deploying.")
+
+
+async def file_search(
+    query: str,
+    folder: str = "",
+    include: Optional[str] = None,
+    exclude: Optional[str] = None,
+    recursive: bool = True,
+    case_sensitive: bool = False,
+    context_lines: int = 0,
+    limit: int = 30,
+    filter: Optional[Dict[str, Any]] = None,
+    scope: Literal["all", "session", "run"] = "all",
+    cursor: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Search UTF-8 files for literal text, optionally restricting paths with include and exclude globs.
+
+    Each matching line includes its path, version, line, column and requested context.
+    Repeat the query with next_cursor until complete is true.
+    """
+    raise RuntimeError("file_search is available when testing with the connic CLI or deploying.")
+
+
+async def file_patch(path: str, expected_version: str, edits: List[Dict[str, str]]) -> Dict[str, Any]:
+    """Apply exact replacements atomically to the version returned by file_read_text or file_search.
+
+    Each {"old_text": "...", "new_text": "..."} must identify one unique, non-overlapping
+    occurrence in the original UTF-8 file. Both file versions must fit in 16 MiB.
+    """
+    raise RuntimeError("file_patch is available when testing with the connic CLI or deploying.")
+
+
 async def file_read(path: str) -> Dict[str, Any]:
     """
     Read a file from project files.
@@ -1289,17 +1340,48 @@ async def file_share_link(paths: List[str]) -> Dict[str, Any]:
     )
 
 
-async def app_publish(app: str, folder: str, instance: Optional[str] = None) -> Dict[str, Any]:
+async def app_list_instances(
+    app: str, search: Optional[str] = None, filter: Optional[Dict[str, Any]] = None,
+    limit: int = 50, cursor: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Find readable instances by title or ID and exact metadata fields. Returns instances and next_cursor."""
+    raise RuntimeError("app_list_instances is available through the connic CLI or after deployment.")
+
+
+async def app_open(app: str, instance: str, folder: str, version: Optional[int] = None) -> Dict[str, Any]:
+    """Copy the current or a selected revision into a new Files folder for editing.
+
+    Returns folder, instance, title, source_version and current_version. Publishing
+    this folder in the same run uses that instance and current_version automatically.
+    """
+    raise RuntimeError("app_open is available through the connic CLI or after deployment.")
+
+
+async def app_list_revisions(
+    app: str, instance: str, limit: int = 50, cursor: Optional[str] = None,
+) -> Dict[str, Any]:
+    """List an instance's revisions. Returns current_version, revisions and next_cursor."""
+    raise RuntimeError("app_list_revisions is available through the connic CLI or after deployment.")
+
+
+async def app_publish(
+    app: str, folder: str, instance: Optional[str] = None, expected_version: Optional[int] = None,
+    title: Optional[str] = None, summary: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """
     Publish a folder of static files as an instance of an app, or update an instance.
 
-    The folder needs an index.html at its top. Agents get this as the app_publish tool
-    when their YAML lists the app under apps; custom code may call it for those apps too.
+    The folder needs an index.html at its top. Declare the app under apps. Use
+    access.apps to control who can create and update instances.
 
     Args:
         app: Key of an app listed under apps in the agent's YAML.
         folder: Folder in Files with the instance's files, such as "drafts/q3-report".
         instance: ID of an instance of the same app to replace with the folder's files. Its URL stays the same.
+        expected_version: The live version when editing began. app_open supplies it for this run.
+        title: Name of the instance in search results.
+        summary: What changed in this revision.
+        metadata: Instance metadata to add or change, subject to access.apps rules.
 
     Returns:
         {"instance": ..., "url": ..., "version": ..., "expires_at": ...}, plus "embed_url" when the
@@ -1312,6 +1394,16 @@ async def app_publish(app: str, folder: str, instance: Optional[str] = None) -> 
         "app_publish will be auto-injected when testing using the connic CLI or deploying. "
         "Run 'connic test' to test your agents with predefined tools."
     )
+
+
+async def app_restore(app: str, instance: str, version: int, expected_version: int) -> Dict[str, Any]:
+    """Publish a previous revision again at the same URL if expected_version is still live."""
+    raise RuntimeError("app_restore is available through the connic CLI or after deployment.")
+
+
+async def app_delete(app: str, instance: str, expected_version: int) -> Dict[str, Any]:
+    """Remove an instance, all its revisions and its embed links if expected_version is still live."""
+    raise RuntimeError("app_delete is available through the connic CLI or after deployment.")
 
 
 async def app_embed_link(
@@ -1409,13 +1501,21 @@ __all__ = [
     "db_list_collections",
     # File tools
     "file_list",
+    "file_patch",
     "file_read",
+    "file_read_text",
+    "file_search",
     "file_write",
     "file_update",
     "file_delete",
     "file_share_link",
     # App tools
     "app_publish",
+    "app_list_instances",
+    "app_open",
+    "app_list_revisions",
+    "app_restore",
+    "app_delete",
     "app_embed_link",
     # Credential tools
     "user_credential",

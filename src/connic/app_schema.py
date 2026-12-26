@@ -49,9 +49,10 @@ Example::
       auth:
         mode: connic
 
-Agents publish instances of an app with the app_publish tool when their
-agents/<name>.yaml lists it under ``apps``. With ``instances_only: true`` the
-app serves only those instances and ``build`` is optional.
+Agents list app keys under ``apps`` in agents/<name>.yaml. Rules in
+``access.apps`` control which instances agents can find, publish, edit or
+delete. With ``instances_only: true`` the app serves only published
+instances and ``build`` is optional.
 
 ``${VAR}`` references are resolved at deploy time from the target
 environment's variables, in ``domain`` and the ``issuer``, ``client_id`` and
@@ -114,6 +115,7 @@ _RESERVED_LOOKUP_NAMES = frozenset({"user", "doc", "new", "file", "run", "sessio
 AGENT_NAMES = frozenset({"user", "context", "session"})
 # Record names each operation's rule may use, on top of user (and the other agent names) and the lookups.
 _RULE_NAMES = {
+    "apps": {"read": {"instance"}, "insert": {"new"}, "update": {"instance", "new"}, "delete": {"instance"}},
     "database": {"read": {"doc"}, "insert": {"new"}, "update": {"doc", "new"}, "delete": {"doc"}},
     "files": {"read": {"file"}, "write": {"new"}, "update": {"file", "new"}, "delete": {"file"}},
     "runs": {"read": {"run"}, "cancel": {"run"}},
@@ -375,6 +377,20 @@ class AppFolderAccess(BaseModel):
     )
 
 
+class AgentInstanceAccess(BaseModel):
+    """Rules for an agent's access to the instances of one app."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    read: Optional[Rule] = None
+    insert: Optional[Rule] = None
+    update: Optional[Rule] = None
+    delete: Optional[Rule] = None
+    set: Optional[Dict[str, SetRule]] = Field(
+        default=None, description="Instance metadata connic sets on insert or on the specified writes.",
+    )
+
+
 class AppRunAccess(BaseModel):
     """Rules for agent runs."""
 
@@ -414,6 +430,7 @@ def _check_access(access: BaseModel, lookups: AbstractSet[str], names: AbstractS
     """Check every rule's syntax and names; ``lookups`` are the lookup names declared next to it."""
     allowed = {*names, *lookups}
     scopes = [
+        *((f"access.apps.{name}", "apps", rules) for name, rules in (getattr(access, "apps", None) or {}).items()),
         *((f"access.database.{name}", "database", rules) for name, rules in (access.database or {}).items()),
         *((f"access.files.{folder}", "files", rules) for folder, rules in (access.files or {}).items()),
         *((f"access.{resource}", resource, getattr(access, resource, None)) for resource in ("runs", "sessions", "approvals")),
@@ -426,8 +443,8 @@ def _check_access(access: BaseModel, lookups: AbstractSet[str], names: AbstractS
             rule = getattr(rules, operation, None)
             if rule is not None:
                 _check_rule(rule, f"{path}.{operation}", allowed | record_names)
-    for resource in ("database", "files"):
-        for name, rules in (getattr(access, resource) or {}).items():
+    for resource in ("database", "files", "apps"):
+        for name, rules in (getattr(access, resource, None) or {}).items():
             for field, entry in (rules.set or {}).items():
                 _check_field_name(field, f"access.{resource}.{name}.set")
                 _check_rule(_set_rule(entry), f"access.{resource}.{name}.set.{field}", allowed)
@@ -479,10 +496,13 @@ class AgentRetrievalAccess(BaseModel):
 
 
 class AgentAccess(BaseModel):
-    """What an agent's database, file and Retrieval tools may read and change. A missing resource or operation is denied."""
+    """Rules for an agent's database, file, Retrieval and app instance tools."""
 
     model_config = ConfigDict(extra="forbid")
 
+    apps: Optional[Dict[str, AgentInstanceAccess]] = Field(
+        default=None, description='Instance rules by declared app key. A named entry takes precedence over "*".',
+    )
     database: Optional[Dict[str, AppCollectionAccess]] = Field(
         default=None, description='Collections, and "*" for every collection without an entry of its own.',
     )

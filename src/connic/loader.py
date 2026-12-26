@@ -81,6 +81,9 @@ PREDEFINED_TOOL_NAMES = {
     # File tools
     "file_list",            # List files and folders, with metadata filters
     "file_read",            # Read a file
+    "file_read_text",       # Read line ranges from a UTF-8 file
+    "file_search",          # Find literal text across files
+    "file_patch",           # Apply exact replacements to a file version
     "file_write",           # Write a text file
     "file_update",          # Move or rename a file or folder, or update file metadata
     "file_delete",          # Delete a file or folder
@@ -211,7 +214,7 @@ def _access_errors(config: AgentConfig) -> List[str]:
     if access is None:
         return []
     errors = []
-    for resource in ("database", "files", "retrieval"):
+    for resource in ("database", "files", "retrieval", "apps"):
         entries = getattr(access, resource) or {}
         if len(entries) > MAX_ACCESS_ENTRIES:
             errors.append(
@@ -2069,9 +2072,7 @@ class ProjectLoader:
             return middleware
             
         except Exception as e:
-            print(escape_terminal_text(f"Warning: Failed to load middleware for {agent_name}: {e}"))
-            self._loaded_middlewares[agent_name] = None
-            return None
+            raise RuntimeError(f"Failed to load middleware for {agent_name}: {e}") from e
 
     def discover_middlewares(self) -> Dict[str, List[str]]:
         """
@@ -2162,9 +2163,7 @@ class ProjectLoader:
             return hook
 
         except Exception as e:
-            print(escape_terminal_text(f"Warning: Failed to load tool hooks for {agent_name}: {e}"))
-            self._loaded_tool_hooks[agent_name] = None
-            return None
+            raise RuntimeError(f"Failed to load tool hooks for {agent_name}: {e}") from e
 
     def discover_tool_hooks(self) -> Dict[str, List[str]]:
         """

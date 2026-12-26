@@ -639,7 +639,7 @@ class FolderPermissions(BaseModel):
     )
     prevent_write: Optional[bool] = Field(
         default=None,
-        description="If true, file_write and file_update are blocked in this folder. Inherits global setting if None."
+        description="If true, file_write, file_patch and file_update are blocked in this folder. Inherits global setting if None."
     )
     session_only: Optional[bool] = Field(
         default=None,
@@ -679,7 +679,7 @@ class FilesAccessConfig(BaseModel):
     )
     prevent_write: bool = Field(
         default=False,
-        description="If true, file_write and file_update are blocked for all folders (can be overridden per folder)."
+        description="If true, file_write, file_patch and file_update are blocked for all folders (can be overridden per folder)."
     )
     session_only: bool = Field(
         default=False,
@@ -1283,7 +1283,7 @@ class McpServerConfig(BaseModel):
 
 class AgentAppConfig(BaseModel):
     """
-    An app in apps/ the agent publishes instances of with the app_publish tool.
+    An app in apps/ whose instances the agent can use according to access.apps.
 
     Example YAML:
         apps:
@@ -1299,7 +1299,7 @@ class AgentAppConfig(BaseModel):
         default=None,
         description=(
             "Optional expression evaluated per run with the same grammar as conditional tools. "
-            "app_publish only offers the app when it evaluates to true."
+            "The agent's instance tools only offer this app when the condition is true."
         ),
     )
     max_age_days: Optional[int] = Field(
@@ -1311,7 +1311,7 @@ class AgentAppConfig(BaseModel):
         default=None,
         description=(
             "context.<path> holding the end user: an ID, or an object with id and optionally email, name and groups. "
-            "app_publish then also returns an embed link signed in as that user."
+            "app_publish and app_restore then return an embed link signed in as that user."
         ),
     )
 
@@ -1499,7 +1499,7 @@ class AgentConfig(BaseModel):
 
     apps: List[AgentAppConfig] = Field(
         default_factory=list,
-        description="Apps in apps/ the agent publishes instances of. Adds the app_publish and app_preview tools when one applies to the run.",
+        description="Apps available to this agent. access.apps controls which instance tools the agent can use.",
     )
 
     # Output schema for structured output (LLM agents only)
@@ -1699,7 +1699,14 @@ class AgentConfig(BaseModel):
         if self.lookups is not None and self.access is None:
             raise ValueError("lookups need access")
         lookups = self.lookups or {}
-        check_lookups(lookups, AGENT_NAMES, _RESERVED_LOOKUP_NAMES | AGENT_NAMES)
+        reserved = _RESERVED_LOOKUP_NAMES | AGENT_NAMES
+        if self.access and self.access.apps is not None:
+            reserved = reserved | {"instance"}
+            declared = {entry.app for entry in self.apps}
+            for key in self.access.apps:
+                if key != "*" and key not in declared:
+                    raise ValueError(f"access.apps.{key}: declare '{key}' under apps")
+        check_lookups(lookups, AGENT_NAMES, reserved)
         if self.access is not None:
             self.access.check_rules(set(lookups))
         return self

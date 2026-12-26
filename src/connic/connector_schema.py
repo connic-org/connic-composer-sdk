@@ -72,7 +72,7 @@ from ipaddress import ip_network
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 
 import yaml
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, ValidationInfo, field_validator, model_validator
 
 from ._connector_catalog import GENERATED_FIELDS
 from .connector_fields import (
@@ -128,7 +128,7 @@ CONNECTION_TYPES = frozenset(CONNECTION_FIELDS)
 # Types whose Bridge belongs to their Connection; a connector-level bridge is deprecated until April 30, 2027.
 CONNECTION_BRIDGE_TYPES = frozenset(name for name, fields in CONNECTION_FIELDS.items() if "bridge_id" in fields)
 DEPRECATION_SUNSET = "April 30, 2027"
-VOICE_TYPES = frozenset({"twilio", "telnyx"})
+VOICE_TYPES = frozenset(_VOICE_NUMBER_PATTERNS)
 # Connectors that answer or place phone calls.
 CALL_TYPES = frozenset(name for name, sections in CONNECTOR_SECTIONS.items() if "calls" in sections)
 
@@ -196,8 +196,9 @@ def _reject_variables(value: Optional[str], label: str) -> None:
         )
 
 
-def _normalize_entries(value: Any, key: str) -> Any:
+def _normalize_entries(value: Any, info: ValidationInfo) -> Any:
     if isinstance(value, list):
+        key = "name" if info.field_name == "agents" else "agent"
         return [{key: item} if isinstance(item, str) else item for item in value]
     return value
 
@@ -344,15 +345,7 @@ class ConnectorOverride(BaseModel):
     calls: Optional[List[Call]] = None
     agents: Optional[List[AgentLink]] = Field(default=None, description="Deprecated; use triggers, results and calls.")
 
-    @field_validator("triggers", "results", "calls", mode="before")
-    @classmethod
-    def _normalize_entries(cls, v: Any) -> Any:
-        return _normalize_entries(v, "agent")
-
-    @field_validator("agents", mode="before")
-    @classmethod
-    def _normalize_agents(cls, v: Any) -> Any:
-        return _normalize_entries(v, "name")
+    _entries = field_validator("triggers", "results", "calls", "agents", mode="before")(_normalize_entries)
 
 
 class ConnectorFile(BaseModel):
@@ -392,15 +385,7 @@ class ConnectorFile(BaseModel):
         default=None, description=f"Deprecated until {DEPRECATION_SUNSET}; use triggers, results and calls.",
     )
 
-    @field_validator("triggers", "results", "calls", mode="before")
-    @classmethod
-    def _normalize_entries(cls, v: Any) -> Any:
-        return _normalize_entries(v, "agent")
-
-    @field_validator("agents", mode="before")
-    @classmethod
-    def _normalize_agents(cls, v: Any) -> Any:
-        return _normalize_entries(v, "name")
+    _entries = field_validator("triggers", "results", "calls", "agents", mode="before")(_normalize_entries)
 
     @field_validator("key")
     @classmethod

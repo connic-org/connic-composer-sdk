@@ -527,10 +527,7 @@ def fix_deprecations(project_root: str = ".") -> FixReport:
     files = _Files(project)
     report = FixReport()
 
-    try:
-        loader.discover_tools()
-    except FileNotFoundError:
-        pass
+    loader.discover_tools()
     try:
         loaded = loader.load_agents()
     except FileNotFoundError:

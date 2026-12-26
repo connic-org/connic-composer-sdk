@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple
 
 import click
 import httpx
+import yaml
 
 if TYPE_CHECKING:
     from .test_schema import TestFile
@@ -28,7 +29,7 @@ from .app_schema import (
     is_app_source,
 )
 from .connector_fields import TOOL_OPERATIONS
-from .core import RetryOptions, model_choices
+from .core import AgentType, RetryOptions, model_choices
 from .loader import ProjectLoader
 from .migrate import register_migrate_command
 from .project_paths import (
@@ -96,10 +97,6 @@ PLUGIN_INSTALLS = (
 )
 
 
-# =============================================================================
-# Output style helpers
-# =============================================================================
-
 def _h1(title: str) -> None:
     """Top-of-command banner. Same shape across every CLI subcommand."""
     click.echo()
@@ -163,7 +160,7 @@ def _select_option(message: str, choices: list[str], default: int = 0) -> int:
     return selected
 
 
-def _done(msg: str = "Done.") -> None:
+def _done(msg: str) -> None:
     """Final line of a successful command."""
     click.echo()
     click.secho(escape_terminal_text(f"  ✓ {msg}"), fg="green", bold=True)
@@ -196,11 +193,11 @@ def _visible_len(s: str) -> int:
     return len(_ANSI_RE.sub("", s))
 
 
-def _table(headers: list[str], rows: list[list[str]], indent: int = 4) -> None:
+def _table(headers: list[str], rows: list[list[str]]) -> None:
     """Render a unicode-box table that respects ANSI-colored cells."""
     if not rows:
         return
-    pad = " " * indent
+    pad = "    "
     widths = [_visible_len(h) for h in headers]
     for row in rows:
         for i, cell in enumerate(row):
@@ -229,8 +226,6 @@ def _truncate(s: str | None, n: int = 800) -> str:
 
 def _trace_label(span: dict) -> str:
     """Human label for a span: tool name from metadata if present, else span name."""
-    import json
-
     name = span.get("name") or "span"
     try:
         meta = json.loads(span.get("metadata_json") or "{}")
@@ -242,10 +237,6 @@ def _trace_label(span: dict) -> str:
 
 def _render_trace_tree(traces: list[dict], indent: int) -> None:
     """Render a simple span tree: glyph, label, duration; errors inline on failures."""
-    import json
-
-    if not traces:
-        return
     valid_ids = {s.get("span_id") for s in traces if s.get("span_id")}
     roots: list[dict] = []
     children: dict[str, list[dict]] = {}
@@ -292,7 +283,7 @@ def _render_trace_tree(traces: list[dict], indent: int) -> None:
 
 
 def _fetch_failed_run_details(
-    client: "httpx.Client", project_id: str, case: dict, limit: int = 3
+    client: "httpx.Client", project_id: str, case: dict
 ) -> dict:
     """Fetch input/output/context/error/traces for a failed case's failed runs."""
     run_ids = case.get("agent_run_ids") or []
@@ -300,7 +291,7 @@ def _fetch_failed_run_details(
     failed_ids = [rid for rid, ok in zip(run_ids, passed) if not ok and rid]
 
     shown: list[dict] = []
-    for rid in failed_ids[:limit]:
+    for rid in failed_ids[:3]:
         try:
             resp = client.get(f"/projects/{project_id}/runs/{rid}")
         except httpx.HTTPError as e:
@@ -333,14 +324,9 @@ def _fetch_failed_run_details(
     return {"total_failed": len(failed_ids), "shown": shown}
 
 
-# =============================================================================
-# File Validation Constants and Helpers
-# =============================================================================
-
 # Deploys build app sources; dev sessions build apps locally and upload only apps/<key>.yaml.
 APPS_DIRECTORY = "apps"
 
-# Allowed file extensions
 ALLOWED_EXTENSIONS = {
     ".py",      # Python scripts
     ".yaml",    # YAML config
@@ -551,7 +537,6 @@ def _validate_project_files(
 
             valid_files.append(filepath)
 
-    # Check requirements.txt
     req_file = Path("requirements.txt")
     if file_states is not None:
         file_states[req_file] = _project_file_state(req_file)
@@ -677,7 +662,6 @@ def main(ctx: click.Context):
 def _write_essential_files(base_path: Path, quiet: bool = False):
     """Write files that are always created during project init."""
 
-    # .gitignore
     gitignore = project_destination(base_path / ".gitignore", base_path)
     if not gitignore.exists():
         gitignore.write_text('''# connic
@@ -709,7 +693,6 @@ build/
 Thumbs.db
 ''')
 
-    # requirements.txt
     requirements = project_destination(base_path / "requirements.txt", base_path)
     if not requirements.exists():
         requirements.write_text('''# Add your tool dependencies below
@@ -717,7 +700,6 @@ Thumbs.db
 # pandas>=2.0.0  # For data processing
 ''')
 
-    # README.md
     readme = project_destination(base_path / "README.md", base_path)
     if not readme.exists():
         readme.write_text('''# connic Agent Project
@@ -767,68 +749,50 @@ See the [connic composer docs]({base_url}/docs/v1/build/project-structure) for:
 - [Middleware]({base_url}/docs/v1/build/middleware)
 '''.format(base_url=DEFAULT_BASE_URL))
 
-    # Output (skip when quiet=True, e.g. when init used templates)
     if not quiet:
         _step("Created essential files:")
         _info(".gitignore")
         _info("requirements.txt")
         _info("README.md")
-        _step("Next steps:")
-        _info("1. Create your first agent anywhere under agents/")
-        _info("2. Run `connic lint` to validate your project")
-        _info("3. Push to your connected repository to deploy")
-        _done(f"Initialized connic project in {base_path.resolve()}")
+        _show_init_steps(base_path)
+
+
+def _show_init_steps(base_path: Path) -> None:
+    _step("Next steps:")
+    _info("1. Create your first agent anywhere under agents/")
+    _info("2. Run `connic lint` to validate your project")
+    _info("3. Push to your connected repository to deploy")
+    _done(f"Initialized connic project in {base_path.resolve()}")
+
+
+def _fetch_github_archive(url: str, name: str, archive: str, directory: Path) -> Path | None:
+    try:
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            response = client.get(url)
+            response.raise_for_status()
+            zip_bytes = response.content
+    except Exception as e:
+        click.echo(f"Could not fetch {name} from GitHub: {e}", err=True)
+        return None
+    try:
+        tmp = Path(tempfile.mkdtemp())
+        zip_path = tmp / archive
+        zip_path.write_bytes(zip_bytes)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(tmp)
+        extracted = tmp / directory
+        return extracted if extracted.exists() else None
+    except Exception as e:
+        click.echo(f"Could not extract {name}: {e}", err=True)
+        return None
 
 
 def _fetch_templates_from_github() -> Path | None:
-    """Download repo zip and extract. Returns path to extracted dir or None."""
-    try:
-        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
-            r = client.get(TEMPLATES_ZIP_URL)
-            r.raise_for_status()
-            zip_bytes = r.content
-    except Exception as e:
-        click.echo(f"Could not fetch templates from GitHub: {e}", err=True)
-        return None
-    try:
-        tmp = tempfile.mkdtemp()
-        zip_path = Path(tmp) / "templates.zip"
-        zip_path.write_bytes(zip_bytes)
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(tmp)
-        # Extract creates connic-awesome-agents-main/
-        extracted = Path(tmp) / "connic-awesome-agents-main"
-        if not extracted.exists():
-            return None
-        return extracted
-    except Exception as e:
-        click.echo(f"Could not extract templates: {e}", err=True)
-        return None
+    return _fetch_github_archive(TEMPLATES_ZIP_URL, "templates", "templates.zip", Path("connic-awesome-agents-main"))
 
 
 def _fetch_skill_from_github() -> Path | None:
-    """Download connic-skill and return the skill directory."""
-    try:
-        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
-            r = client.get(SKILL_ZIP_URL)
-            r.raise_for_status()
-            zip_bytes = r.content
-    except Exception as e:
-        click.echo(f"Could not fetch skill from GitHub: {e}", err=True)
-        return None
-    try:
-        tmp = tempfile.mkdtemp()
-        zip_path = Path(tmp) / "connic-skill.zip"
-        zip_path.write_bytes(zip_bytes)
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(tmp)
-        skill_dir = Path(tmp) / "connic-skill-main" / SKILL_RELATIVE_PATH
-        if not skill_dir.exists():
-            return None
-        return skill_dir
-    except Exception as e:
-        click.echo(f"Could not extract skill: {e}", err=True)
-        return None
+    return _fetch_github_archive(SKILL_ZIP_URL, "skill", "connic-skill.zip", Path("connic-skill-main") / SKILL_RELATIVE_PATH)
 
 
 def _install_skill(source: Path, destination: Path = SKILL_DESTINATION, *, base_path: Path = Path(".")) -> None:
@@ -919,12 +883,10 @@ def _update_installed_plugins(
     if not claude_installations:
         return succeeded
 
-    marketplace_updated = _run_plugin_update(
+    if not _run_plugin_update(
         "the Claude Code marketplace",
         ("claude", "plugin", "marketplace", "update", "connic"),
-    )
-    succeeded = marketplace_updated and succeeded
-    if not marketplace_updated:
+    ):
         return False
 
     for installation in claude_installations:
@@ -955,11 +917,11 @@ def _update_installed_plugins(
     return succeeded
 
 
-def _update_skill_installations(base_path: Path = Path(".")) -> bool:
+def _update_skill_installations() -> bool:
     destinations = tuple(
-        base_path / destination
+        destination
         for destination in SKILL_DESTINATIONS
-        if (base_path / destination / "SKILL.md").is_file()
+        if (destination / "SKILL.md").is_file()
     )
     if destinations:
         _step("Fetching the connic skill from GitHub...")
@@ -970,7 +932,7 @@ def _update_skill_installations(base_path: Path = Path(".")) -> bool:
         _ok("Fetched")
         for destination in destinations:
             _step(f"Updating {destination.as_posix()}...")
-            _install_skill(source, destination, base_path=base_path)
+            _install_skill(source, destination)
             _ok("Updated")
 
     installations, check_failures = get_installed_plugins()
@@ -1283,11 +1245,7 @@ def init(name: str, templates: str | None, skill: bool):
     if skill:
         _install_skill_from_github(base_path)
         _offer_plugin_installs()
-        _step("Next steps:")
-        _info("1. Create your first agent anywhere under agents/")
-        _info("2. Run `connic lint` to validate your project")
-        _info("3. Push to your connected repository to deploy")
-        _done(f"Initialized connic project in {base_path.resolve()}")
+        _show_init_steps(base_path)
 
 
 @main.command()
@@ -1424,68 +1382,47 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
         _err(str(e))
         return False
 
-    # Discover tools
     if not quiet:
         _step("Discovering tools...")
-    try:
-        tools = loader.discover_tools()
-        errors.extend(loader._load_errors)
-        loader._load_errors.clear()
-        total_tools = sum(len(funcs) for funcs in tools.values())
-        if not quiet:
-            if tools:
-                _ok(f"{total_tools} tool(s) in {len(tools)} module(s)")
-                for module, functions in sorted(tools.items()):
-                    if verbose:
-                        _info(f"{module}:")
-                        for func in functions:
-                            _info(f"  - {func}")
-                    else:
-                        _info(f"{module}: {', '.join(functions)}")
-            else:
-                _info("No tools found in tools/ directory")
-    except FileNotFoundError:
-        if not quiet:
-            _info("No tools/ directory found")
-        tools = {}
+    tools = loader.discover_tools()
+    errors.extend(loader._load_errors)
+    loader._load_errors.clear()
+    total_tools = sum(len(funcs) for funcs in tools.values())
+    if not quiet:
+        if tools:
+            _ok(f"{total_tools} tool(s) in {len(tools)} module(s)")
+            for module, functions in sorted(tools.items()):
+                if verbose:
+                    _info(f"{module}:")
+                    for func in functions:
+                        _info(f"  - {func}")
+                else:
+                    _info(f"{module}: {', '.join(functions)}")
+        else:
+            _info("No tools found in tools/ directory")
 
-    # Discover middlewares
     if not quiet:
         _step("Discovering middlewares...")
-    try:
-        middlewares = loader.discover_middlewares()
-        loader._load_errors.clear()  # middleware errors are non-fatal
-        if not quiet:
-            if middlewares:
-                _ok(f"middlewares for {len(middlewares)} agent(s)")
-                for agent_name, hooks in sorted(middlewares.items()):
-                    _info(f"{agent_name}: {', '.join(hooks)}")
-            else:
-                _info("No middlewares found in middleware/ directory")
-    except FileNotFoundError:
-        if not quiet:
-            _info("No middleware/ directory found")
-        middlewares = {}
+    middlewares = loader.discover_middlewares()
+    if not quiet:
+        if middlewares:
+            _ok(f"middlewares for {len(middlewares)} agent(s)")
+            for agent_name, hooks in sorted(middlewares.items()):
+                _info(f"{agent_name}: {', '.join(hooks)}")
+        else:
+            _info("No middlewares found in middleware/ directory")
 
-    # Discover tool hooks
     if not quiet:
         _step("Discovering tool hooks...")
-    try:
-        tool_hooks = loader.discover_tool_hooks()
-        loader._load_errors.clear()  # hook errors are non-fatal
-        if not quiet:
-            if tool_hooks:
-                _ok(f"hooks for {len(tool_hooks)} agent(s)")
-                for agent_name, available in sorted(tool_hooks.items()):
-                    _info(f"{agent_name}: {', '.join(available)}")
-            else:
-                _info("No hooks found in hooks/ directory")
-    except FileNotFoundError:
-        if not quiet:
-            _info("No hooks/ directory found")
-        tool_hooks = {}
+    tool_hooks = loader.discover_tool_hooks()
+    if not quiet:
+        if tool_hooks:
+            _ok(f"hooks for {len(tool_hooks)} agent(s)")
+            for agent_name, available in sorted(tool_hooks.items()):
+                _info(f"{agent_name}: {', '.join(available)}")
+        else:
+            _info("No hooks found in hooks/ directory")
 
-    # Load agents
     if not quiet:
         _step("Loading agents...")
     try:
@@ -1506,7 +1443,6 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
         _info("Run `connic init` to create a sample project.")
         return False
 
-    # Validate each agent
     loaded_agent_names = {a.config.name for a in agents}
     deprecation_warnings: list[str] = []
     for agent in agents:
@@ -1517,26 +1453,21 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
                 f"{config.source_path}: approval.tools is deprecated. Use guardrails.tools or run connic lint --fix."
             )
         if config.reasoning_budget is not None:
-            location = config.source_path or config.name
             deprecation_warnings.append(
-                f"{location}: reasoning_budget is deprecated and only works with legacy models; "
+                f"{config.source_path}: reasoning_budget is deprecated and only works with legacy models; "
                 "use reasoning_effort instead."
             )
         if config.uses_legacy_access():
-            location = config.source_path or config.name
-            import yaml as _yaml
-
             from .lint_fix import access_replacement
 
-            replacement = _yaml.safe_dump({"access": access_replacement(config)}, sort_keys=False).rstrip()
+            replacement = yaml.safe_dump({"access": access_replacement(config)}, sort_keys=False).rstrip()
             deprecation_warnings.append(
-                f"{location}: database, retrieval and files are deprecated; replace them with:\n{replacement}"
+                f"{config.source_path}: database, retrieval and files are deprecated; replace them with:\n{replacement}"
             )
         for server in config.mcp_servers:
             if server.oauth:
-                location = config.source_path or config.name
                 deprecation_warnings.append(
-                    f"{location}: mcp_servers '{server.name}': oauth is deprecated; replace it with:\n"
+                    f"{config.source_path}: mcp_servers '{server.name}': oauth is deprecated; replace it with:\n"
                     f"credential:\n  name: {server.oauth.app}\n  user: {server.oauth.user}"
                     + ("\n  connect_tool: true" if server.oauth.connect_tool else "")
                 )
@@ -1547,7 +1478,6 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
         for line in rest:
             _info(f"  {line}")
 
-    # Load connectors
     if not quiet:
         _step("Loading connectors...")
     connectors = loader.load_connectors(agents)
@@ -1578,7 +1508,6 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
         elif not loader.connectors_dir.exists():
             _info("No connectors/ directory found")
 
-    # Load apps
     if not quiet:
         _step("Loading apps...")
     apps = loader.load_apps(connectors, agents=agents)
@@ -1595,7 +1524,6 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
         elif not loader.apps_dir.exists():
             _info("No apps/ directory found")
 
-    # Check test suites
     if not quiet:
         _step("Checking test suites...")
     suite_count, suite_errors = _test_suite_errors(loader.project_root, loaded_agent_names)
@@ -1621,18 +1549,16 @@ def _run_lint(verbose: bool = False, quiet: bool = False, project_root: str = ".
         _ok(f"Lint passed: {len(agents)} agent(s) validated ({', '.join(agent_names)}){connector_summary}{app_summary}")
         return True
 
-    # Verbose output: print per-agent boxes
     _ok(f"{len(agents)} agent(s) loaded")
     click.echo()
 
     for agent in agents:
         config = agent.config
-        agent_type = config.type.value if hasattr(config.type, 'value') else str(config.type)
+        agent_type = config.type.value
         type_label = {"llm": "🧠 LLM", "sequential": "🔗 Workflow", "workflow": "🔗 Workflow", "tool": "🔧 Tool"}.get(agent_type, agent_type)
 
         click.echo(escape_terminal_text(f"  ┌─ {config.name} [{type_label}]"))
-        if config.source_path:
-            click.echo(escape_terminal_text(f"  │  Path: {config.source_path}"))
+        click.echo(escape_terminal_text(f"  │  Path: {config.source_path}"))
         click.echo(escape_terminal_text(f"  │  Description: {config.description}"))
 
         if agent_type == "llm":
@@ -1748,11 +1674,8 @@ def lint(verbose: bool, fix: bool):
 def tools():
     """List all available tools in the project."""
     _h1("Tools")
-    try:
-        loader = ProjectLoader(".", validation_only=True)
-        discovered = loader.discover_tools()
-    except FileNotFoundError:
-        _fail_and_exit("No tools/ directory found.")
+    loader = ProjectLoader(".", validation_only=True)
+    discovered = loader.discover_tools()
 
     if discovered:
         _step("Available tools:")
@@ -1786,10 +1709,6 @@ def tools():
                 _info(f"connectors/{key}.yaml ({connectors[key].type}): {', '.join(operations)}")
         _info("Reference them as connector:<key>.<tool>, or connector:<key>.* for all tools of a connector")
 
-
-# =============================================================================
-# Test Command - Cloud Dev Mode with Hot Reload
-# =============================================================================
 
 
 # Backend `phase` strings → one-line user-facing labels. Unknown phases are
@@ -1949,7 +1868,6 @@ def _render_failed_runs(detail: dict | None) -> None:
             _info(f"    Output:  {_truncate(run['output'])}")
         ctx = run.get("run_context")
         if ctx:
-            import json
             _info(f"    Context: {_truncate(json.dumps(ctx))}")
         if run.get("error"):
             _info(f"    Error:   {_truncate(run['error'])}")
@@ -1967,8 +1885,6 @@ def _discover_test_suites(project_root: Path) -> list[tuple[str, str, "TestFile 
     Returns ``(path, agent_name, parsed, error)`` per suite. Raises
     ``ValueError`` when ``tests/`` itself is a symlink.
     """
-    import yaml as _yaml
-
     from .test_schema import SuiteLoader, TestFile
 
     tests_dir = project_root / "tests"
@@ -1984,7 +1900,7 @@ def _discover_test_suites(project_root: Path) -> list[tuple[str, str, "TestFile 
         agent_name = path.stem
         try:
             with open(contained_source(path, tests_dir)) as f:
-                doc = _yaml.load(f, Loader=SuiteLoader)
+                doc = yaml.load(f, Loader=SuiteLoader)
             if doc is None:
                 continue
             if isinstance(doc, dict) and isinstance(doc.get("agent"), str):
@@ -2058,7 +1974,6 @@ def _compute_local_coverage(project_root: Path) -> dict:
     Auto-injected discovery markers (`search_tools`, `use_tool`) are excluded
     so users don't get penalised for plumbing they didn't author.
     """
-    from .core import AgentType
     from .test_schema import TestFile
 
     loader = ProjectLoader(str(project_root), validation_only=True)
@@ -2080,7 +1995,7 @@ def _compute_local_coverage(project_root: Path) -> dict:
 
     rows: list[dict] = []
     for agent in agents:
-        if getattr(agent.config, "is_test_variant", False):
+        if agent.config.is_test_variant:
             continue
 
         agent_name = agent.config.name
@@ -2124,7 +2039,7 @@ def _compute_local_coverage(project_root: Path) -> dict:
 
         rows.append({
             "name": agent_name,
-            "type": agent.config.type.value if isinstance(agent.config.type, AgentType) else str(agent.config.type),
+            "type": agent.config.type.value,
             "has_tests": bool(suites),
             "tools_total": len(agent_tools),
             "tools_covered": len(covered),
@@ -2436,13 +2351,11 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
         CONNIC_API_KEY      - Your API key
         CONNIC_PROJECT_ID   - Your project ID
     """
-    import hashlib
     import queue
     import signal
     import threading
     import time
 
-    import httpx
     from watchdog.events import FileSystemEventHandler
     from watchdog.observers import Observer
 
@@ -2482,7 +2395,6 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
         _info("Or run: connic login")
         sys.exit(1)
 
-    # Validate local project
     _step("Validating project files...")
     try:
         loader = ProjectLoader(".", validation_only=True)
@@ -2500,10 +2412,7 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
             for error in loader._load_errors:
                 _err(error)
             sys.exit(1)
-        agent_summaries = [
-            f"{a.config.name} ({a.config.source_path})" if a.config.source_path else a.config.name
-            for a in agents
-        ]
+        agent_summaries = [f"{a.config.name} ({a.config.source_path})" for a in agents]
         _ok(f"{len(agents)} agent(s): {', '.join(agent_summaries)}")
         if apps:
             _ok(f"{len(apps)} app(s): {', '.join(apps)}")
@@ -2516,17 +2425,11 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
     client = httpx.Client(base_url=api_url, headers=headers, timeout=120.0)
     
     session_id = None
-    cleaned_up = False
     server_terminated = False  # True if session was already cleaned up by server
     watch_cleanup = None
     
     def cleanup():
         """Clean up dev session on exit."""
-        nonlocal cleaned_up
-        if cleaned_up:
-            return
-        cleaned_up = True
-
         # Skip cleanup if server already terminated the session
         if session_id and not server_terminated:
             click.echo()
@@ -2545,7 +2448,6 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
                 _warn(f"Cleanup failed: {e}")
         client.close()
     
-    # Register cleanup handler
     def signal_handler(sig, frame):
         sys.exit(0)
 
@@ -2556,7 +2458,6 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
         signal.signal(signal.SIGINT, signal_handler)
         signal.signal(signal.SIGTERM, signal_handler)
 
-        # Create test session
         _step("Creating dev session...")
         body = {}
         if name:
@@ -2588,19 +2489,16 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
         _ok(f"Session id: {session_id}")
         _ok(f"Environment: {env_name}")
 
-        # Poll for container to be ready
         _step("Starting dev runner container (this can take a minute on first build)...")
         max_wait = 600  # 10 minutes max
         poll_interval = 3
         waited = 0
         container_ready = False
 
-        consecutive_errors = 0
         while waited < max_wait:
             try:
                 status_resp = client.get(f"/test-sessions/{session_id}")
                 if status_resp.status_code == 200:
-                    consecutive_errors = 0
                     status_data = status_resp.json()
                     container_status = status_data.get("container_status", "starting")
 
@@ -2610,13 +2508,10 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
                         break
                     elif container_status == "failed":
                         _err("Container failed to start")
-                        cleanup()
                         sys.exit(1)
-                else:
-                    consecutive_errors += 1
 
             except Exception:
-                consecutive_errors += 1
+                pass
 
             time.sleep(poll_interval)
             waited += poll_interval
@@ -2624,20 +2519,12 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
         if not container_ready:
             _err("Container did not start within 10 minutes")
             _info("Check backend logs for details")
-            cleanup()
             sys.exit(1)
-        
-        # Create and upload tarball of agent files
-        def create_tarball() -> tuple[bytes, str]:
-            """Create a tarball of agent files and return (content, hash)."""
-            content, _ = _package_project_files(include_apps=True, app_sources=False)
-            content_hash = hashlib.sha256(content).hexdigest()
-            return content, content_hash
         
         def upload_files() -> _DevUploadResult:
             """Upload current files to the test session."""
             try:
-                content, content_hash = create_tarball()
+                content, _ = _package_project_files(include_apps=True, app_sources=False)
             except ValueError as e:
                 return _DevUploadResult("failed", error=str(e))
             
@@ -2658,12 +2545,8 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
             detail = _response_error_text(upload_resp)
             if upload_resp.status_code == 409 and detail.startswith("requirements.txt changed."):
                 return _DevUploadResult("recreate_session", error=detail)
-            if upload_resp.status_code == 409:
-                return _DevUploadResult("failed", error=f"Upload failed: {detail}")
             if upload_resp.status_code == 400 and "not active" in detail.lower():
                 return _DevUploadResult("session_ended")
-            if upload_resp.status_code == 400:
-                return _DevUploadResult("failed", error=f"Upload failed: {detail}")
             if upload_resp.status_code == 404:
                 return _DevUploadResult("session_ended")
             return _DevUploadResult("failed", error=f"Upload failed: {detail}")
@@ -2687,21 +2570,17 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
                 click.secho(f"  [{stamp}]     ✓ Runner loaded the changes", fg="green")
             return True
 
-        # Initial upload
         _step("Uploading initial files...")
         current_hash = None
         uploaded = upload_files()
         if uploaded.status == "session_ended":
             _err("Session ended unexpectedly")
-            cleanup()
             sys.exit(1)
         elif uploaded.status == "recreate_session":
             _warn(uploaded.error)
-            current_hash = None  # Will retry on file change
         elif uploaded.status == "failed":
             _warn(uploaded.error)
             _info("Fix the issue and save to retry...")
-            current_hash = None  # Will retry on file change
         elif uploaded.files_hash:
             current_hash = uploaded.files_hash
             _ok(f"Uploaded {uploaded.size_bytes} bytes (hash: {current_hash[:16]}...)")
@@ -2960,7 +2839,6 @@ def dev(name: str | None, quick: bool, api_url: str, api_key: str, project_id: s
 
         observer.start()
         
-        # Track last status check time
         last_status_check = time.time()
         STATUS_CHECK_INTERVAL = 30  # Check session status every 30 seconds
         last_runner_check = 0.0
@@ -3111,8 +2989,6 @@ def test(env: str | None, filter_name: str | None, coverage: bool, as_json: bool
         connic test --json                # Machine-readable output for CI
         connic test --coverage            # Static per-agent coverage report
     """
-    import json
-
     if coverage:
         report = _compute_local_coverage(Path("."))
         if as_json:
@@ -3125,25 +3001,15 @@ def test(env: str | None, filter_name: str | None, coverage: bool, as_json: bool
         sys.exit(1 if report.get("error") or any(r.get("parse_error") for r in report["agents"]) else 0)
 
 
-    import httpx
-
-    # Load credentials from .connic if available.
-    connic_file = Path(".connic")
-    if connic_file.exists():
-        try:
-            cfg = json.loads(connic_file.read_text())
-            api_key = api_key or cfg.get("api_key")
-            project_id = project_id or cfg.get("project_id")
-        except Exception:
-            pass
-
+    cfg = _load_project_config()
+    api_key = api_key or cfg.get("api_key")
+    project_id = project_id or cfg.get("project_id")
+    if not as_json:
+        _h1("Test")
     if not api_key or not project_id:
-        if not as_json:
-            _h1("Test")
         _fail_and_exit("API key and project ID required. Run `connic login`.")
 
     if not as_json:
-        _h1("Test")
         _step("Checking test suites...")
     suite_count, suite_errors = _check_project_suites()
     if suite_errors:
@@ -3228,15 +3094,10 @@ def test(env: str | None, filter_name: str | None, coverage: bool, as_json: bool
         "cases": cases,
     }
 
-    if result["status"] == "cancelled":
-        if as_json:
-            click.echo(json.dumps(json_result, indent=2))
-        else:
-            _warn("Test run was cancelled.")
-        sys.exit(1)
-
     if as_json:
         click.echo(json.dumps(json_result, indent=2))
+    elif result["status"] == "cancelled":
+        _warn("Test run was cancelled.")
     else:
         _render_test_cases(cases)
         passed_n = sum(1 for c in cases if c["passed"])
@@ -3274,7 +3135,6 @@ def login(token: str | None, api_key: str | None, project_id: str | None, base_u
         connic login --token <project_id>:<api_key>
         connic login --api-key cnc_xxx --project-id <uuid>
     """
-    import json
     import webbrowser
 
     _h1("Login")
@@ -3468,10 +3328,6 @@ def plan(env: str | None, against: Path | None, as_json: bool):
     _info("Environment resources, credentials, permissions and plan limits are checked at deployment.")
 
 
-# =============================================================================
-# Deploy Command - Upload and deploy to connic cloud
-# =============================================================================
-
 def _find_deploy_environment(environments: list[dict], value: str) -> dict:
     matches = [env for env in environments if env["name"] == value]
     if not matches:
@@ -3549,9 +3405,6 @@ def deploy(
         CONNIC_BASE_URL     - Base URL (default: https://connic.co)
     """
     import base64
-    import hashlib
-
-    import httpx
     
     if list_environments and (env or yes):
         raise click.UsageError("Use --list without --env or --yes.")
@@ -3563,7 +3416,6 @@ def deploy(
     
     _h1("Deploy")
 
-    # Validate required config
     if not api_key or not project_id:
         missing = "API key" if not api_key else "Project ID"
         _err(f"{missing} required.")
@@ -3572,7 +3424,6 @@ def deploy(
         _info("  CONNIC_PROJECT_ID — Project Settings → General")
         sys.exit(1)
 
-    # Lint before deploying
     if not list_environments:
         _step("Validating project files...")
         if not _run_lint(quiet=True):
@@ -3584,7 +3435,6 @@ def deploy(
         "Content-Type": "application/json",
     }
 
-    # Check project status and resolve environment.
     _step("Checking project and environment...")
     try:
         with httpx.Client(base_url=api_url, headers=headers, timeout=30.0) as client:
@@ -3639,7 +3489,6 @@ def deploy(
     except httpx.ConnectError:
         _fail_and_exit("Failed to connect to connic API")
 
-    # Package files into tarball
     _step("Packaging upload...")
     try:
         tar_data, valid_files = _package_project_files(include_apps=True)
@@ -3668,7 +3517,6 @@ def deploy(
         _info("Deployment cancelled.")
         return
 
-    # Upload and create deployment
     _step("Submitting to backend...")
     try:
         with httpx.Client(base_url=api_url, headers=headers, timeout=120.0) as client:

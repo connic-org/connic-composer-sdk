@@ -44,6 +44,9 @@ DOCUMENTED_PREDEFINED_TOOLS = [
     "db_list_collections",
     "file_list",
     "file_read",
+    "file_read_text",
+    "file_search",
+    "file_patch",
     "file_write",
     "file_update",
     "file_delete",
@@ -97,6 +100,9 @@ def test_documented_predefined_tools_can_be_referenced_from_agent_yaml(tmp_path)
           - db_list_collections
           - file_list
           - file_read
+          - file_read_text
+          - file_search
+          - file_patch
           - file_write
           - file_update
           - file_delete
@@ -2156,7 +2162,7 @@ def test_load_middleware_with_only_cleanup(tmp_path, validation_only):
     assert loader.discover_middlewares() == {"support": ["cleanup"]}
 
 
-def test_load_middleware_import_failure_returns_none_and_logs_warning(tmp_path, capsys):
+def test_load_middleware_import_failure_raises_and_discovery_logs_warning(tmp_path, capsys):
     write_file(
         tmp_path / "middleware" / "support.py",
         """
@@ -2166,7 +2172,8 @@ def test_load_middleware_import_failure_returns_none_and_logs_warning(tmp_path, 
 
     loader = ProjectLoader(str(tmp_path))
 
-    assert loader.load_middleware("support") is None
+    with pytest.raises(RuntimeError, match="missing CRM SDK"):
+        loader.load_middleware("support")
     assert loader.discover_middlewares() == {}
     assert "Failed to load middleware for support" in capsys.readouterr().out
 
@@ -2195,7 +2202,7 @@ def test_load_tool_hooks_ignores_non_callable_hook_attributes(tmp_path):
     assert loader.discover_tool_hooks() == {"billing": ["after"]}
 
 
-def test_load_tool_hooks_import_failure_returns_none_and_logs_warning(tmp_path, capsys):
+def test_load_tool_hooks_import_failure_raises_and_discovery_logs_warning(tmp_path, capsys):
     write_file(
         tmp_path / "hooks" / "billing.py",
         """
@@ -2205,7 +2212,8 @@ def test_load_tool_hooks_import_failure_returns_none_and_logs_warning(tmp_path, 
 
     loader = ProjectLoader(str(tmp_path))
 
-    assert loader.load_tool_hooks("billing") is None
+    with pytest.raises(RuntimeError, match="missing audit SDK"):
+        loader.load_tool_hooks("billing")
     assert loader.discover_tool_hooks() == {}
     assert "Failed to load tool hooks for billing" in capsys.readouterr().out
 
