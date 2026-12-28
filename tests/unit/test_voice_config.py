@@ -91,6 +91,7 @@ def test_voice_rejects_input_guardrails():
 @pytest.mark.parametrize(("field", "value"), [
     ("approval", {"tools": ["trigger_agent"]}),
     ("context_compression", {"model": "connic/gpt-5.6-luna"}),
+    ("prompt_cache", {"boundary": "system"}),
 ])
 def test_voice_rejects_unsupported_execution_settings(field, value):
     with pytest.raises(ValidationError, match=f"{field}.* is not supported for voice agents"):

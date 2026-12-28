@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Union
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, JsonValue, StrictBool, ValidationInfo, field_validator, model_validator
 
+from ._prompt_cache import BYOK_PROMPT_CACHES, CACHE_DURATION_PATTERN, MANAGED_PROMPT_CACHES
 from .app_schema import (
     _RESERVED_LOOKUP_NAMES,
     AGENT_NAMES,
@@ -365,6 +366,52 @@ def model_choices(model: Union[str, List[Union[str, Dict[str, str]]], None]) -> 
     if isinstance(model, list):
         return [next(iter(entry.items())) if isinstance(entry, dict) else (entry, None) for entry in model]
     return [(model, None)] if model else []
+
+
+def _prompt_cache_capabilities(model: str) -> dict | None:
+    if model.startswith("connic/"):
+        return MANAGED_PROMPT_CACHES.get(model)
+    return next((data for pattern, data in BYOK_PROMPT_CACHES.items() if re.fullmatch(pattern, model)), None)
+
+
+class PromptCacheConfig(BaseModel):
+    """Controls the reusable prefix of a text agent's model requests."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    boundary: Literal["auto", "static", "system", "conversation", "none"] = "auto"
+    duration: str = Field(default="default", strict=True, pattern=rf"^(?:default|{CACHE_DURATION_PATTERN})$")
+
+    @property
+    def automatic(self) -> bool:
+        return self.boundary == "auto" and self.duration == "default"
+
+    @model_validator(mode="after")
+    def validate_duration(self):
+        if self.boundary == "none" and self.duration != "default":
+            raise ValueError("prompt_cache.duration requires a cache boundary other than none")
+        return self
+
+    def validate_model(self, model: str) -> None:
+        self.validate_capabilities(model, _prompt_cache_capabilities(model))
+
+    def validate_capabilities(self, model: str, capabilities: dict | None) -> None:
+        if self.automatic:
+            return
+        if not capabilities:
+            raise ValueError(f"{model} does not support explicit prompt_cache settings")
+        if self.boundary not in capabilities["boundaries"]:
+            raise ValueError(f"{model} does not support prompt_cache.boundary {self.boundary}")
+        durations = capabilities["durations"]
+        if self.duration != "default" and self.duration not in durations:
+            raise ValueError(f"{model} supports prompt_cache.duration of {', '.join(durations)} or default")
+
+    def effective(self, model: str) -> dict[str, str]:
+        duration = self.duration
+        if duration == "default" and self.boundary != "none":
+            if capabilities := _prompt_cache_capabilities(model):
+                duration = capabilities["default_duration"]
+        return {"boundary": self.boundary, "duration": duration}
 
 
 class SessionConfig(BaseModel):
@@ -1574,6 +1621,11 @@ class AgentConfig(BaseModel):
         description="Context compression configuration for long-running LLM sessions.",
     )
 
+    prompt_cache: Optional[PromptCacheConfig] = Field(
+        default=None,
+        description="Reusable prefix and requested cache duration for text model calls.",
+    )
+
     sandbox: Optional[SandboxConfig] = Field(
         default=None,
         description="Sandbox configuration. Adds the run_code tool, which runs Python code; "
@@ -1764,6 +1816,13 @@ class AgentConfig(BaseModel):
             raise ValueError("sandbox is only supported for LLM agents")
         if self.sandbox is not None and self.sandbox.tool_code_mode and self.voice_config is not None:
             raise ValueError("sandbox.tool_code_mode is not supported for voice agents")
+        if self.prompt_cache is not None:
+            if self.type != AgentType.LLM:
+                raise ValueError("prompt_cache is only supported for LLM agents")
+            if self.voice_config is not None:
+                raise ValueError("prompt_cache is not supported for voice agents")
+            for model, _ in model_choices(self.model) + model_choices(self.fallback_model):
+                self.prompt_cache.validate_model(model)
         if self.type == AgentType.LLM:
             if not self.model:
                 raise ValueError("LLM agents require 'model' to be specified")

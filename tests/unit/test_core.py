@@ -4,6 +4,7 @@ import warnings
 
 import pytest
 
+from connic._prompt_cache import MANAGED_PROMPT_CACHES
 from connic.core import (
     Agent,
     AgentConfig,
@@ -148,6 +149,34 @@ def test_agent_config_model_list_keeps_order_and_default():
 def test_agent_config_rejects_invalid_model_list(model, message):
     with pytest.raises(ValueError, match=message):
         AgentConfig(**_llm_agent(model=model))
+
+
+@pytest.mark.parametrize(("overrides", "cache"), [
+    pytest.param({"model": [{"connic/gemini-3.8-flash": "input.fast"}, "connic/claude-sonnet-5.5"]}, {"boundary": "none"}, id="conditional"),
+    pytest.param({"fallback_model": "openai/gpt-5.6-sol"}, {"duration": "1h"}, id="fallback-duration"),
+    pytest.param({"model": "bedrock/anthropic.claude-sonnet-4-20250514-v1:0"}, {"duration": "1h"}, id="bedrock-short-only"),
+    pytest.param({"model": "connic/claude-not-in-catalog"}, {"boundary": "system"}, id="unknown-managed"),
+    pytest.param({}, {"duration": "0m"}, id="zero-duration"),
+    pytest.param({}, {"boundary": "none", "duration": "5m"}, id="disabled-duration"),
+    pytest.param({}, {"ttl": "1h"}, id="unknown-setting"),
+    pytest.param({"type": "tool", "tool_name": "lookup"}, {"boundary": "system"}, id="tool-agent"),
+])
+def test_agent_config_rejects_unavailable_prompt_cache_policies(overrides, cache):
+    with pytest.raises(ValueError, match="prompt_cache"):
+        AgentConfig(**_llm_agent(**{"model": "connic/claude-sonnet-5.5", **overrides}, prompt_cache=cache))
+
+
+def test_agent_config_uses_advertised_cache_durations_and_boundaries(monkeypatch):
+    model = "connic/claude-test"
+    monkeypatch.setitem(MANAGED_PROMPT_CACHES, model, {
+        "default_duration": "1h", "durations": ["5m", "1h", "73s"], "boundaries": ["auto", "system"],
+    })
+    config = AgentConfig(**_llm_agent(model=model, prompt_cache={"duration": "73s"}))
+    assert config.prompt_cache.effective(model) == {"boundary": "auto", "duration": "73s"}
+    default = AgentConfig(**_llm_agent(model=model, prompt_cache={"boundary": "system"}))
+    assert default.prompt_cache.effective(model) == {"boundary": "system", "duration": "1h"}
+    with pytest.raises(ValueError, match="prompt_cache.boundary"):
+        AgentConfig(**_llm_agent(model=model, prompt_cache={"boundary": "conversation"}))
 
 
 def test_agent_config_llm_requires_system_prompt():
